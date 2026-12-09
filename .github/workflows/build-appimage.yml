@@ -1,0 +1,46 @@
+name: Build AppImage
+
+on:
+  push:
+    branches:
+      - main
+    tags:
+      - "v*"
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    runs-on: ubuntu-22.04
+    timeout-minutes: 45
+    steps:
+      - name: Check out source
+        uses: actions/checkout@v4
+
+      - name: Install build and packaging dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install --yes --no-install-recommends \
+            build-essential cmake curl file libegl1-mesa-dev libgl1-mesa-dev \
+            libglvnd-dev libusb-1.0-0-dev libwayland-dev libx11-dev \
+            libxkbcommon-dev libxkbcommon-x11-0 xvfb zlib1g-dev
+
+      - name: Install stable Rust
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Cache Rust dependencies
+        uses: Swatinem/rust-cache@v2
+
+      - name: Build and test AppImage
+        run: bash scripts/build-appimage.sh
+
+      - name: Upload AppImage
+        uses: actions/upload-artifact@v4
+        with:
+          name: heimdall-appimage-x86_64
+          path: dist/*.AppImage
+          if-no-files-found: error
+          retention-days: 14
