@@ -2115,7 +2115,7 @@ impl eframe::App for HeimdallApp {
             )),
             Some(UtilitiesAction::BrowsePrintPit) => {
                 if let Some(path) = rfd::FileDialog::new()
-                    .add_filter("PIT files", &["pit"])
+                    .add_filter("PIT files", &["pit", "PIT"])
                     .pick_file()
                 {
                     self.utility_pit_file = path.display().to_string();
@@ -2138,7 +2138,7 @@ impl eframe::App for HeimdallApp {
         match flash_form_action {
             Some(FlashFormAction::BrowsePit) => {
                 if let Some(path) = rfd::FileDialog::new()
-                    .add_filter("PIT files", &["pit"])
+                    .add_filter("PIT files", &["pit", "PIT"])
                     .pick_file()
                 {
                     self.select_flash_pit(path);
@@ -3130,7 +3130,7 @@ mod tests {
     #[test]
     fn changing_pit_remaps_existing_files_by_partition_name() {
         let directory = package_test_dir();
-        let pit = directory.join("new-layout.pit");
+        let pit = directory.join("new-layout.PIT");
         let image = directory.join("system.img");
         let mut pit_data = pit_fixture();
         pit_data[28 + 8..28 + 12].copy_from_slice(&99u32.to_le_bytes());
