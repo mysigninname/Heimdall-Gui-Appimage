@@ -1707,21 +1707,36 @@ fn render_load_package_tab(ui: &mut egui::Ui, app: &mut HeimdallApp) -> Option<L
 
             columns[1].vertical(|ui| {
                 let package = app.loaded_package.as_ref();
+                let available_height = ui.available_height();
+                let package_files_height = if available_height.is_finite() && available_height > 0.0
+                {
+                    (available_height - 100.0).clamp(400.0, 700.0)
+                } else {
+                    500.0
+                };
                 ui.group(|ui| {
                     ui.heading("Package Files");
-                    egui::ScrollArea::vertical()
-                        .max_height(360.0)
-                        .show(ui, |ui| {
-                            if let Some(package) = package {
-                                ui.label(format!("PIT: {}", package.manifest.pit_filename));
-                                ui.separator();
-                                for file in &package.manifest.files {
-                                    ui.label(format!("{} — {}", file.id, file.filename));
-                                }
-                            } else {
-                                ui.label("Package contents will appear here after loading.");
-                            }
-                        });
+                    let mut contents = package
+                        .map(|package| {
+                            std::iter::once(format!("PIT: {}", package.manifest.pit_filename))
+                                .chain(
+                                    package
+                                        .manifest
+                                        .files
+                                        .iter()
+                                        .map(|file| format!("{} — {}", file.id, file.filename)),
+                                )
+                                .collect::<Vec<_>>()
+                                .join("\n")
+                        })
+                        .unwrap_or_default();
+                    ui.add(
+                        egui::TextEdit::multiline(&mut contents)
+                            .desired_width(f32::INFINITY)
+                            .min_size(egui::vec2(ui.available_width(), package_files_height))
+                            .hint_text("Package contents will appear here after loading.")
+                            .interactive(false),
+                    );
                 });
                 ui.group(|ui| {
                     ui.checkbox(
