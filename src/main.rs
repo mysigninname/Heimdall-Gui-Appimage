@@ -1273,10 +1273,21 @@ fn forward_output<R: BufRead>(reader: R, sender: Sender<ProcessEvent>) {
 }
 
 fn main() -> eframe::Result<()> {
+    let icon_image = image::load_from_memory(include_bytes!("../assets/heimdall-frontend.png"))
+        .expect("bundled Heimdall icon must be a valid PNG")
+        .into_rgba8();
+    let (icon_width, icon_height) = icon_image.dimensions();
+    let icon = egui::IconData {
+        rgba: icon_image.into_raw(),
+        width: icon_width,
+        height: icon_height,
+    };
     let options = eframe::NativeOptions {
         viewport: egui::ViewportBuilder::default()
             .with_inner_size([1180.0, 820.0])
-            .with_min_inner_size([960.0, 680.0]),
+            .with_min_inner_size([960.0, 680.0])
+            .with_app_id("heimdall-gui")
+            .with_icon(icon),
         ..Default::default()
     };
     eframe::run_native(
@@ -1820,16 +1831,21 @@ fn render_load_package_tab(ui: &mut egui::Ui, app: &mut HeimdallApp) -> Option<L
                                 .interactive(false),
                         );
                     });
-                    ui.group(|ui| {
-                        ui.checkbox(
-                            &mut app.package_repartition_recommended,
-                            "Repartition Recommended",
-                        );
-                        ui.checkbox(
-                            &mut app.package_no_reboot_recommended,
-                            "No Reboot Recommended",
-                        );
-                    });
+                    ui.add_enabled_ui(
+                        !app.package_load_busy && !app.busy && app.loaded_package.is_some(),
+                        |ui| {
+                            ui.group(|ui| {
+                                ui.checkbox(
+                                    &mut app.package_repartition_recommended,
+                                    "Repartition Recommended",
+                                );
+                                ui.checkbox(
+                                    &mut app.package_no_reboot_recommended,
+                                    "No Reboot Recommended",
+                                );
+                            });
+                        },
+                    );
                 });
             });
         },
@@ -2199,6 +2215,14 @@ mod tests {
         );
         assert!(super::validated_developer_homepage("file:///etc/passwd").is_err());
         assert!(super::validated_developer_homepage("not a URL").is_err());
+    }
+
+    #[test]
+    fn bundled_window_icon_is_a_decodable_png() {
+        let icon = image::load_from_memory(include_bytes!("../assets/heimdall-frontend.png"))
+            .expect("bundled Heimdall icon should decode");
+        assert!(icon.width() > 0);
+        assert!(icon.height() > 0);
     }
 
     #[test]
