@@ -15,7 +15,7 @@ cleanup() {
 }
 trap cleanup EXIT
 
-for command in cmake c++ make curl tar; do
+for command in cargo cmake c++ make curl tar; do
   if ! command -v "$command" >/dev/null 2>&1; then
     printf 'Missing required build command: %s\n' "$command" >&2
     exit 1
@@ -42,28 +42,34 @@ fi
 
 cmake -S "$source_dir" -B "$WORK_DIR/build" \
   -DCMAKE_BUILD_TYPE=Release \
-  -DDISABLE_FRONTEND=OFF
+  -DDISABLE_FRONTEND=ON
 cmake --build "$WORK_DIR/build" --parallel "$(nproc)"
 
-for binary in heimdall heimdall-frontend; do
-  if [[ ! -x "$WORK_DIR/build/bin/$binary" ]]; then
-    printf 'Expected build output is missing: %s\n' "$binary" >&2
-    exit 1
-  fi
-done
+export CARGO_TARGET_DIR="$WORK_DIR/cargo-target"
+cargo test --manifest-path "$ROOT_DIR/Cargo.toml"
+cargo build --manifest-path "$ROOT_DIR/Cargo.toml" --release
+
+if [[ ! -x "$WORK_DIR/build/bin/heimdall" ]]; then
+  printf 'Expected CLI build output is missing: %s\n' "$WORK_DIR/build/bin/heimdall" >&2
+  exit 1
+fi
+if [[ ! -x "$WORK_DIR/cargo-target/release/heimdall-gui" ]]; then
+  printf 'Expected Rust GUI build output is missing.\n' >&2
+  exit 1
+fi
 
 mkdir -p -- "$APPDIR/bin" "$APPDIR/share/licenses/heimdall"
 install -m 755 "$WORK_DIR/build/bin/heimdall" "$APPDIR/bin/heimdall"
-install -m 755 "$WORK_DIR/build/bin/heimdall-frontend" "$APPDIR/bin/heimdall-frontend"
+install -m 755 "$WORK_DIR/cargo-target/release/heimdall-gui" "$APPDIR/bin/heimdall-gui"
 install -m 644 "$source_dir/LICENSE" "$APPDIR/share/licenses/heimdall/LICENSE"
 
-cat > "$APPDIR/heimdall-frontend.desktop" <<'EOF'
+cat > "$APPDIR/heimdall-gui.desktop" <<'EOF'
 [Desktop Entry]
 Type=Application
-Name=Heimdall Frontend
+Name=Heimdall
 Comment=Flash Samsung Galaxy devices with Heimdall
-Exec=heimdall-frontend
-TryExec=heimdall-frontend
+Exec=heimdall-gui
+TryExec=heimdall-gui
 Icon=heimdall-frontend
 Categories=Utility;
 Terminal=false
@@ -73,11 +79,11 @@ curl --fail --location --retry 3 "$QUICK_SHARUN_URL" \
   --output "$WORK_DIR/quick-sharun"
 chmod 755 "$WORK_DIR/quick-sharun"
 
-# Sharun places AppDir/bin on PATH so the frontend can find the bundled CLI.
+# Sharun places AppDir/bin on PATH so the GUI can find the bundled CLI.
 ICON="$ROOT_DIR/assets/heimdall-frontend.png" APPDIR="$APPDIR" \
-  MAIN_BIN=heimdall-frontend DEPLOY_QT=1 DEPLOY_OPENGL=1 QT_DIR=qt5 \
+  MAIN_BIN=heimdall-gui DEPLOY_OPENGL=1 \
   "$WORK_DIR/quick-sharun" \
-  "$APPDIR/bin/heimdall-frontend" "$APPDIR/bin/heimdall"
+  "$APPDIR/bin/heimdall-gui" "$APPDIR/bin/heimdall"
 
 ICON="$ROOT_DIR/assets/heimdall-frontend.png" APPDIR="$APPDIR" \
   OUTPATH="$WORK_DIR/output" "$WORK_DIR/quick-sharun" --make-appimage

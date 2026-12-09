@@ -1,21 +1,22 @@
 # Heimdall GUI AppImage
 
-An x86_64 Sharun-based AppImage containing both the Heimdall CLI and the Qt 5 Heimdall Frontend. The frontend is Heimdall's upstream GUI; when it starts the CLI, Sharun's bundled `bin` directory is on `PATH`, so it uses the copy included in the same AppImage. The AppImage uses the Heimdall icon in `assets/heimdall-frontend.png`.
+An x86_64 Sharun-based AppImage containing the Heimdall CLI and a native Rust/egui GUI. The GUI runs the bundled CLI directly, streams its output, and asks for an explicit typed confirmation before any `flash` command. The AppImage uses the icon in `assets/heimdall-frontend.png`.
 
 > **Warning:** Heimdall writes firmware to a connected device. Flashing can permanently damage or “brick” a device if done incorrectly. Read the upstream instructions, verify firmware and device details, and proceed only if you understand the risk.
 
 ## Build
 
-The script downloads and builds upstream Heimdall `v1.4.2`, packages the CLI and frontend with a pinned quick-sharun revision, and runs a GUI smoke test under Xvfb.
+The script downloads and builds upstream Heimdall `v1.4.2` CLI and the Rust GUI, packages both with a pinned quick-sharun revision, and runs a GUI smoke test under Xvfb.
 
 On Ubuntu or Debian, install the build dependencies:
 
 ```sh
-sudo apt-get install build-essential cmake curl file libgl1-mesa-dev \
-  libglvnd-dev libusb-1.0-0-dev qtbase5-dev xvfb zlib1g-dev
+sudo apt-get install build-essential cmake curl file libegl1-mesa-dev \
+  libgl1-mesa-dev libglvnd-dev libusb-1.0-0-dev libwayland-dev libx11-dev \
+  libxkbcommon-dev xvfb zlib1g-dev
 ```
 
-Then run:
+Install stable Rust with [rustup](https://rustup.rs/), then run:
 
 ```sh
 bash scripts/build-appimage.sh
@@ -32,7 +33,7 @@ chmod +x dist/*.AppImage
 ./dist/*.AppImage
 ```
 
-The GUI opens by default. To run the bundled CLI, pass its command-line arguments after the AppImage path, for example:
+The GUI opens by default. It includes quick buttons for device detection and version information, a command-argument editor, and a live output panel. Enter one CLI argument per line. Any command beginning with `flash` requires typing `FLASH` in the confirmation dialog before the bundled CLI is started; arguments are passed directly without a shell. To run the bundled CLI directly, pass its command-line arguments after `heimdall`, for example:
 
 ```sh
 ./dist/*.AppImage heimdall version
