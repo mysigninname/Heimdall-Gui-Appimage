@@ -1022,7 +1022,6 @@ fn parse_pit_bytes(data: &[u8]) -> Result<Vec<PitPartition>, String> {
         Ok(String::from_utf8_lossy(&bytes[..end]).trim().to_owned())
     };
     let mut partitions = Vec::new();
-    let mut ids = std::collections::HashSet::new();
     for index in 0..entry_count {
         let offset = HEADER_SIZE + index * ENTRY_SIZE;
         let id = read_u32(offset + 8)
@@ -1030,9 +1029,6 @@ fn parse_pit_bytes(data: &[u8]) -> Result<Vec<PitPartition>, String> {
         let name = read_field(offset + 36, 32)?;
         if name.is_empty() || name == "PIT" || name == "PT" {
             continue;
-        }
-        if !ids.insert(id) {
-            return Err(format!("The PIT contains duplicate partition ID {id}."));
         }
         partitions.push(PitPartition {
             id,
@@ -2115,7 +2111,7 @@ impl eframe::App for HeimdallApp {
             )),
             Some(UtilitiesAction::BrowsePrintPit) => {
                 if let Some(path) = rfd::FileDialog::new()
-                    .add_filter("PIT files", &["pit", "PIT"])
+                    .add_filter("PIT files", &["pit"])
                     .pick_file()
                 {
                     self.utility_pit_file = path.display().to_string();
@@ -2138,7 +2134,7 @@ impl eframe::App for HeimdallApp {
         match flash_form_action {
             Some(FlashFormAction::BrowsePit) => {
                 if let Some(path) = rfd::FileDialog::new()
-                    .add_filter("PIT files", &["pit", "PIT"])
+                    .add_filter("PIT files", &["pit"])
                     .pick_file()
                 {
                     self.select_flash_pit(path);
@@ -3093,6 +3089,17 @@ mod tests {
     }
 
     #[test]
+    fn accepts_duplicate_partition_ids_like_upstream() {
+        let mut pit = pit_fixture();
+        let second_id = 28 + 3 * 132 + 8;
+        pit[second_id..second_id + 4].copy_from_slice(&42u32.to_le_bytes());
+
+        let partitions = parse_pit_bytes(&pit).expect("upstream accepts duplicate PIT IDs");
+        assert_eq!(partitions.len(), 2);
+        assert_eq!(partitions[0].id, partitions[1].id);
+    }
+
+    #[test]
     fn flash_settings_require_a_valid_pit_and_complete_file_mappings() {
         let directory = package_test_dir();
         let mut package = PackageForm::default();
@@ -3130,7 +3137,7 @@ mod tests {
     #[test]
     fn changing_pit_remaps_existing_files_by_partition_name() {
         let directory = package_test_dir();
-        let pit = directory.join("new-layout.PIT");
+        let pit = directory.join("new-layout.pit");
         let image = directory.join("system.img");
         let mut pit_data = pit_fixture();
         pit_data[28 + 8..28 + 12].copy_from_slice(&99u32.to_le_bytes());
