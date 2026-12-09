@@ -2385,7 +2385,7 @@ fn render_flash_configuration(
                         let mut pit_path = package.pit_path.clone();
                         ui.add(
                             egui::TextEdit::singleline(&mut pit_path)
-                                .desired_width((ui.available_width() - 70.0).max(0.0))
+                                .desired_width((ui.available_width() - 102.0).max(0.0))
                                 .interactive(false),
                         );
                         if ui
@@ -2394,6 +2394,9 @@ fn render_flash_configuration(
                         {
                             action = Some(FlashFormAction::BrowsePit);
                         }
+                        ui.button("?").on_hover_text(
+                            "You can retrieve/download your device's PIT file from the Utilities tab.",
+                        );
                     });
                     ui.add_enabled_ui(pit_loaded && !busy, |ui| {
                         ui.checkbox(&mut package.repartition, "Repartition");
@@ -2438,6 +2441,16 @@ fn render_flash_configuration(
                             package.files[index].partition_id = id.to_string();
                         }
                     }
+                    ui.horizontal(|ui| {
+                        ui.label("Partition ID");
+                        let mut partition_id = selection.map(|id| id.to_string()).unwrap_or_default();
+                        ui.add(
+                            egui::TextEdit::singleline(&mut partition_id)
+                                .desired_width(ui.available_width())
+                                .interactive(false),
+                        )
+                        .on_hover_text("This ID is provided by the selected PIT partition.");
+                    });
                     ui.horizontal(|ui| {
                         ui.label("File");
                         let mut file_path = selected_index
@@ -2491,39 +2504,49 @@ fn render_flash_configuration(
         columns[1].vertical(|ui| {
             ui.group(|ui| {
                 ui.heading("Partitions (Files)");
-                ui.add_enabled_ui(pit_loaded && !busy, |ui| {
-                    egui::ScrollArea::vertical()
-                        .max_height(250.0)
-                        .show(ui, |ui| {
-                            for (index, file) in package.files.iter().enumerate() {
-                                let partition_name = file
-                                    .partition_id
-                                    .parse::<u32>()
-                                    .ok()
-                                    .and_then(|id| {
-                                        package
-                                            .pit_partitions
-                                            .iter()
-                                            .find(|partition| partition.id == id)
-                                    })
-                                    .map(|partition| partition.name.as_str())
-                                    .unwrap_or("Unknown partition");
-                                let filename = Path::new(&file.path)
-                                    .file_name()
-                                    .and_then(|name| name.to_str())
-                                    .filter(|name| !name.is_empty())
-                                    .unwrap_or("(select a file)");
-                                if ui
-                                    .selectable_label(
-                                        package.selected_file_index == Some(index),
-                                        format!("{partition_name} — {filename}"),
-                                    )
-                                    .clicked()
-                                {
-                                    package.selected_file_index = Some(index);
-                                }
-                            }
-                        });
+                egui::Frame::group(ui.style()).show(ui, |ui| {
+                    let list_width = ui.available_width();
+                    ui.allocate_ui_with_layout(
+                        egui::vec2(list_width, 190.0),
+                        egui::Layout::top_down(egui::Align::Min),
+                        |ui| {
+                            ui.add_enabled_ui(pit_loaded && !busy, |ui| {
+                                egui::ScrollArea::vertical()
+                                    .auto_shrink([false, false])
+                                    .max_height(190.0)
+                                    .show(ui, |ui| {
+                                        for (index, file) in package.files.iter().enumerate() {
+                                            let partition_name = file
+                                                .partition_id
+                                                .parse::<u32>()
+                                                .ok()
+                                                .and_then(|id| {
+                                                    package
+                                                        .pit_partitions
+                                                        .iter()
+                                                        .find(|partition| partition.id == id)
+                                                })
+                                                .map(|partition| partition.name.as_str())
+                                                .unwrap_or("Unknown partition");
+                                            let filename = Path::new(&file.path)
+                                                .file_name()
+                                                .and_then(|name| name.to_str())
+                                                .filter(|name| !name.is_empty())
+                                                .unwrap_or("(select a file)");
+                                            if ui
+                                                .selectable_label(
+                                                    package.selected_file_index == Some(index),
+                                                    format!("{partition_name} — {filename}"),
+                                                )
+                                                .clicked()
+                                            {
+                                                package.selected_file_index = Some(index);
+                                            }
+                                        }
+                                    });
+                            });
+                        },
+                    );
                 });
                 ui.horizontal(|ui| {
                     if ui
