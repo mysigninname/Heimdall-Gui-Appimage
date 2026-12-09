@@ -26,7 +26,7 @@ jobs:
           sudo apt-get install --yes --no-install-recommends \
             build-essential cmake curl file libegl1-mesa-dev libgl1-mesa-dev \
             libglvnd-dev libusb-1.0-0-dev libwayland-dev libx11-dev \
-            libxkbcommon-dev xvfb zlib1g-dev
+            libxkbcommon-dev libxkbcommon-x11-0 xvfb zlib1g-dev
 
       - name: Install stable Rust
         uses: dtolnay/rust-toolchain@stable

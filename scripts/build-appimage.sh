@@ -15,7 +15,7 @@ cleanup() {
 }
 trap cleanup EXIT
 
-for command in cargo cmake c++ make curl tar; do
+for command in cargo cmake c++ make curl tar xvfb-run; do
   if ! command -v "$command" >/dev/null 2>&1; then
     printf 'Missing required build command: %s\n' "$command" >&2
     exit 1

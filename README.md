@@ -13,7 +13,7 @@ On Ubuntu or Debian, install the build dependencies:
 ```sh
 sudo apt-get install build-essential cmake curl file libegl1-mesa-dev \
   libgl1-mesa-dev libglvnd-dev libusb-1.0-0-dev libwayland-dev libx11-dev \
-  libxkbcommon-dev xvfb zlib1g-dev
+  libxkbcommon-dev libxkbcommon-x11-0 xvfb zlib1g-dev
 ```
 
 Install stable Rust with [rustup](https://rustup.rs/), then run:
@@ -22,7 +22,7 @@ Install stable Rust with [rustup](https://rustup.rs/), then run:
 bash scripts/build-appimage.sh
 ```
 
-The resulting AppImage is written to `dist/`. To skip only the GUI smoke test (for example, when Xvfb is unavailable), set `SKIP_GUI_SMOKE_TEST=1`. The GitHub Actions workflow builds and uploads the AppImage artifact on pushes to `main`, tags, pull requests, and manual runs.
+The resulting AppImage is written to `dist/`. Xvfb is required while packaging so Sharun can discover libraries the GUI loads dynamically. To skip only the final GUI launch smoke test, set `SKIP_GUI_SMOKE_TEST=1`. The GitHub Actions workflow builds and uploads the AppImage artifact on pushes to `main`, tags, pull requests, and manual runs.
 
 ## Run
 
