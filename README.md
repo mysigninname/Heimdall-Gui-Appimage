@@ -35,6 +35,8 @@ chmod +x dist/*.AppImage
 
 The GUI opens by default. Its **CLI actions** list is loaded from Heimdall's own help output, so it displays every action and its complete documented option syntax for the bundled CLI. Choose an action or type any action name (including one added by another CLI build); enter its arguments one argv item per line. Each line is passed unchanged, with no shell tokenization or expansion. Any `flash` action requires typing `FLASH` in the confirmation dialog before the CLI is started.
 
+The **Advanced** menu's **Resume Connection** and **Verbose Output** options add Heimdall's `--resume` and `--verbose` flags to Flash commands only. **Donate** opens the Glass Echidna donation page. **Help > About Heimdall** describes the tabs and displays both application versions.
+
 The header shows both versions separately: the GUI/AppImage release version and the version reported by the bundled Heimdall CLI. The GUI release version defaults to the Cargo package version (`0.1.0`) and uses the version from a `v*` Git tag in GitHub Actions. To run the CLI directly, pass its command-line arguments after `heimdall`, for example:
 
 ```sh
