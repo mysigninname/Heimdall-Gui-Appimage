@@ -78,6 +78,7 @@ struct PackagePlan {
 enum AppTab {
     Cli,
     CreatePackage,
+    Utilities,
 }
 
 struct PackageForm {
@@ -85,7 +86,8 @@ struct PackageForm {
     firmware_version: String,
     platform_name: String,
     platform_version: String,
-    developers: String,
+    developers: Vec<String>,
+    new_developer: String,
     homepage: String,
     donation_url: String,
     devices: Vec<SupportedDevice>,
@@ -111,7 +113,8 @@ impl Default for PackageForm {
             firmware_version: String::new(),
             platform_name: "Android".to_owned(),
             platform_version: String::new(),
-            developers: String::new(),
+            developers: Vec::new(),
+            new_developer: String::new(),
             homepage: String::new(),
             donation_url: String::new(),
             devices: Vec::new(),
@@ -149,6 +152,8 @@ struct HeimdallApp {
     pending_flash: Option<Vec<String>>,
     flash_confirmation: String,
     package: PackageForm,
+    utility_pit_destination: String,
+    utility_pit_file: String,
 }
 
 impl Default for HeimdallApp {
@@ -170,6 +175,8 @@ impl Default for HeimdallApp {
             pending_flash: None,
             flash_confirmation: String::new(),
             package: PackageForm::default(),
+            utility_pit_destination: String::new(),
+            utility_pit_file: String::new(),
         }
     }
 }
@@ -403,7 +410,7 @@ impl PackageForm {
             firmware_version: self.firmware_version.clone(),
             platform_name: self.platform_name.clone(),
             platform_version: self.platform_version.clone(),
-            developers: self.developers.clone(),
+            developers: self.developers.join("\n"),
             homepage: self.homepage.clone(),
             donation_url: self.donation_url.clone(),
             devices: self.devices.clone(),
@@ -854,19 +861,32 @@ impl eframe::App for HeimdallApp {
         }
 
         let mut start_package_build = false;
+        let mut utility_command = None;
+        let package_tab_enabled =
+            !self.package.pit_path.trim().is_empty() && !self.package.files.is_empty();
         egui::CentralPanel::default().show(context, |ui| {
             ui.horizontal(|ui| {
                 if ui
-                    .selectable_label(self.active_tab == AppTab::Cli, "CLI")
+                    .selectable_label(self.active_tab == AppTab::Cli, "Flash")
                     .clicked()
                 {
                     self.active_tab = AppTab::Cli;
                 }
+                let create_package = ui.add_enabled(
+                    package_tab_enabled || self.active_tab == AppTab::CreatePackage,
+                    egui::SelectableLabel::new(
+                        self.active_tab == AppTab::CreatePackage,
+                        "Create Package",
+                    ),
+                );
+                if create_package.clicked() {
+                    self.active_tab = AppTab::CreatePackage;
+                }
                 if ui
-                    .selectable_label(self.active_tab == AppTab::CreatePackage, "Create Package")
+                    .selectable_label(self.active_tab == AppTab::Utilities, "Utilities")
                     .clicked()
                 {
-                    self.active_tab = AppTab::CreatePackage;
+                    self.active_tab = AppTab::Utilities;
                 }
             });
             ui.separator();
@@ -921,6 +941,9 @@ impl eframe::App for HeimdallApp {
                 );
 
                 ui.add_space(8.0);
+                render_flash_configuration(ui, &mut self.package);
+
+                ui.add_space(8.0);
                 ui.colored_label(
                     egui::Color32::from_rgb(235, 180, 90),
                     "Flashing can permanently damage your device. Verify the device, every argument, and every firmware file before proceeding.",
@@ -968,11 +991,24 @@ impl eframe::App for HeimdallApp {
                         );
                     });
             } else {
-                start_package_build = render_package_form(ui, &mut self.package);
+                if self.active_tab == AppTab::CreatePackage {
+                    start_package_build = render_package_form(ui, &mut self.package);
+                } else {
+                    utility_command = render_utilities_tab(
+                        ui,
+                        self.busy,
+                        &mut self.utility_pit_destination,
+                        &mut self.utility_pit_file,
+                        &mut self.output,
+                    );
+                }
             }
         });
         if start_package_build {
             self.start_package_build();
+        }
+        if let Some(arguments) = utility_command {
+            self.run(arguments);
         }
 
         if self.pending_flash.is_some() {
@@ -1011,140 +1047,273 @@ impl eframe::App for HeimdallApp {
     }
 }
 
+fn render_utilities_tab(
+    ui: &mut egui::Ui,
+    busy: bool,
+    pit_destination: &mut String,
+    pit_file: &mut String,
+    output: &mut String,
+) -> Option<Vec<String>> {
+    let mut command = None;
+    egui::ScrollArea::vertical().show(ui, |ui| {
+        ui.columns(3, |columns| {
+            columns[0].group(|ui| {
+                ui.heading("Detect Device");
+                if ui.add_enabled(!busy, egui::Button::new("Detect")).clicked() {
+                    command = Some(vec!["detect".to_owned()]);
+                }
+            });
+            columns[1].group(|ui| {
+                ui.heading("Close PC Screen");
+                if ui.add_enabled(!busy, egui::Button::new("Close")).clicked() {
+                    command = Some(vec!["close-pc-screen".to_owned()]);
+                }
+            });
+            columns[2].group(|ui| {
+                ui.heading("Download PIT");
+                ui.label("Destination File");
+                ui.text_edit_singleline(pit_destination);
+                if ui
+                    .add_enabled(
+                        !busy && !pit_destination.trim().is_empty(),
+                        egui::Button::new("Download"),
+                    )
+                    .clicked()
+                {
+                    command = Some(vec![
+                        "download-pit".to_owned(),
+                        "--output".to_owned(),
+                        pit_destination.trim().to_owned(),
+                    ]);
+                }
+            });
+        });
+
+        ui.add_space(8.0);
+        ui.horizontal(|ui| {
+            ui.group(|ui| {
+                ui.heading("Print PIT");
+                ui.label("PIT File");
+                ui.text_edit_singleline(pit_file);
+                if ui
+                    .add_enabled(
+                        !busy && !pit_file.trim().is_empty(),
+                        egui::Button::new("Print"),
+                    )
+                    .clicked()
+                {
+                    command = Some(vec![
+                        "print-pit".to_owned(),
+                        "--file".to_owned(),
+                        pit_file.trim().to_owned(),
+                    ]);
+                }
+            });
+            ui.group(|ui| {
+                ui.heading("Output");
+                if ui.add_enabled(!busy, egui::Button::new("Clear")).clicked() {
+                    output.clear();
+                }
+            });
+        });
+
+        egui::ScrollArea::vertical()
+            .auto_shrink([false, false])
+            .stick_to_bottom(true)
+            .show(ui, |ui| {
+                ui.add(
+                    egui::TextEdit::multiline(output)
+                        .desired_width(f32::INFINITY)
+                        .interactive(false)
+                        .font(egui::TextStyle::Monospace),
+                );
+            });
+    });
+    command
+}
+
+fn render_flash_configuration(ui: &mut egui::Ui, package: &mut PackageForm) {
+    ui.group(|ui| {
+        ui.heading("Options");
+        ui.columns(2, |columns| {
+            columns[0].group(|ui| {
+                ui.heading("PIT");
+                ui.text_edit_singleline(&mut package.pit_path);
+                ui.checkbox(&mut package.repartition, "Repartition");
+            });
+            columns[1].group(|ui| {
+                ui.heading("Partition Details");
+                egui::Grid::new("partition-input-grid")
+                    .num_columns(2)
+                    .spacing([8.0, 4.0])
+                    .show(ui, |ui| {
+                        ui.label("Partition ID");
+                        ui.text_edit_singleline(&mut package.new_partition_id);
+                        ui.end_row();
+                        ui.label("File");
+                        ui.text_edit_singleline(&mut package.new_file_path);
+                        ui.end_row();
+                    });
+                if ui.button("Add").clicked() {
+                    package.files.push(PartitionFileInput {
+                        partition_id: std::mem::take(&mut package.new_partition_id),
+                        path: std::mem::take(&mut package.new_file_path),
+                    });
+                }
+                let mut remove_file = None;
+                egui::ScrollArea::vertical()
+                    .max_height(90.0)
+                    .show(ui, |ui| {
+                        for (index, file) in package.files.iter().enumerate() {
+                            ui.horizontal(|ui| {
+                                ui.label(format!("{} — {}", file.partition_id, file.path));
+                                if ui.small_button("Remove").clicked() {
+                                    remove_file = Some(index);
+                                }
+                            });
+                        }
+                    });
+                if let Some(index) = remove_file {
+                    package.files.remove(index);
+                }
+            });
+        });
+        ui.group(|ui| {
+            ui.heading("Session");
+            ui.checkbox(&mut package.no_reboot, "No Reboot");
+            ui.label("No Reboot is included in firmware package metadata.");
+        });
+    });
+}
+
 fn render_package_form(ui: &mut egui::Ui, package: &mut PackageForm) -> bool {
     let mut build_requested = false;
     egui::ScrollArea::vertical().show(ui, |ui| {
-        ui.heading("Create Heimdall firmware package");
-        ui.label("Creates a flat .tar.gz archive containing firmware.xml, the PIT, and mapped partition files.");
+        ui.columns(4, |columns| {
+            for (column, (title, value)) in columns.iter_mut().zip([
+                ("Firmware Name", &mut package.firmware_name),
+                ("Firmware Version", &mut package.firmware_version),
+                ("Platform Name", &mut package.platform_name),
+                ("Platform Version", &mut package.platform_version),
+            ]) {
+                column.group(|ui| {
+                    ui.heading(title);
+                    ui.text_edit_singleline(value);
+                });
+            }
+        });
 
-        ui.add_space(8.0);
-        ui.heading("Firmware information");
-        egui::Grid::new("firmware-info-grid")
-            .num_columns(2)
-            .spacing([12.0, 6.0])
-            .show(ui, |ui| {
-                ui.label("Firmware name");
-                ui.text_edit_singleline(&mut package.firmware_name);
-                ui.end_row();
-                ui.label("Firmware version");
-                ui.text_edit_singleline(&mut package.firmware_version);
-                ui.end_row();
-                ui.label("Platform name");
-                ui.text_edit_singleline(&mut package.platform_name);
-                ui.end_row();
-                ui.label("Platform version");
-                ui.text_edit_singleline(&mut package.platform_version);
-                ui.end_row();
-                ui.label("Developer names");
-                ui.add(
-                    egui::TextEdit::multiline(&mut package.developers)
-                        .desired_rows(2)
-                        .hint_text("One name per line"),
-                );
-                ui.end_row();
-                ui.label("Homepage URL (optional)");
-                ui.text_edit_singleline(&mut package.homepage);
-                ui.end_row();
-                ui.label("Donation URL (optional)");
-                ui.text_edit_singleline(&mut package.donation_url);
-                ui.end_row();
+        ui.add_space(6.0);
+        let mut remove_developer = None;
+        ui.group(|ui| {
+            ui.heading("Developers");
+            ui.columns(2, |columns| {
+                egui::ScrollArea::vertical()
+                    .max_height(82.0)
+                    .show(&mut columns[0], |ui| {
+                        for (index, developer) in package.developers.iter().enumerate() {
+                            ui.horizontal(|ui| {
+                                ui.label(developer);
+                                if ui.small_button("Remove").clicked() {
+                                    remove_developer = Some(index);
+                                }
+                            });
+                        }
+                    });
+                columns[1].group(|ui| {
+                    ui.heading("Developer Info");
+                    ui.horizontal(|ui| {
+                        ui.label("Name");
+                        ui.text_edit_singleline(&mut package.new_developer);
+                        if ui.button("Add").clicked() {
+                            let name = package.new_developer.trim();
+                            if !name.is_empty() {
+                                package.developers.push(name.to_owned());
+                                package.new_developer.clear();
+                            }
+                        }
+                    });
+                    ui.horizontal(|ui| {
+                        ui.label("Homepage");
+                        ui.text_edit_singleline(&mut package.homepage);
+                    });
+                    ui.horizontal(|ui| {
+                        ui.label("Donate");
+                        ui.text_edit_singleline(&mut package.donation_url);
+                    });
+                });
             });
+        });
 
-        ui.add_space(8.0);
-        ui.heading("Supported devices");
-        egui::Grid::new("device-input-grid")
-            .num_columns(2)
-            .spacing([12.0, 6.0])
-            .show(ui, |ui| {
-                ui.label("Manufacturer");
-                ui.text_edit_singleline(&mut package.device_manufacturer);
-                ui.end_row();
-                ui.label("Device name");
-                ui.text_edit_singleline(&mut package.device_name);
-                ui.end_row();
-                ui.label("Product code");
-                ui.text_edit_singleline(&mut package.device_product_code);
-                ui.end_row();
-            });
-        if ui.button("Add supported device").clicked() {
-            package.devices.push(SupportedDevice {
-                manufacturer: std::mem::take(&mut package.device_manufacturer),
-                name: std::mem::take(&mut package.device_name),
-                product_code: std::mem::take(&mut package.device_product_code),
-            });
+        if let Some(index) = remove_developer {
+            package.developers.remove(index);
         }
-        let mut remove_device = None;
-        for (index, device) in package.devices.iter().enumerate() {
-            ui.horizontal(|ui| {
-                ui.label(format!(
-                    "{} — {} ({})",
-                    device.manufacturer, device.name, device.product_code
-                ));
-                if ui.small_button("Remove").clicked() {
-                    remove_device = Some(index);
+
+        ui.add_space(6.0);
+        ui.columns(2, |columns| {
+            let mut remove_device = None;
+            columns[0].group(|ui| {
+                ui.heading("Supported Devices");
+                egui::ScrollArea::vertical()
+                    .max_height(100.0)
+                    .show(ui, |ui| {
+                        for (index, device) in package.devices.iter().enumerate() {
+                            ui.horizontal(|ui| {
+                                ui.label(format!(
+                                    "{} — {} ({})",
+                                    device.manufacturer, device.name, device.product_code
+                                ));
+                                if ui.small_button("Remove Device").clicked() {
+                                    remove_device = Some(index);
+                                }
+                            });
+                        }
+                    });
+            });
+            columns[1].group(|ui| {
+                ui.heading("Device Info");
+                egui::Grid::new("device-input-grid")
+                    .num_columns(2)
+                    .spacing([8.0, 4.0])
+                    .show(ui, |ui| {
+                        ui.label("Name");
+                        ui.text_edit_singleline(&mut package.device_name);
+                        ui.end_row();
+                        ui.label("Manufacturer");
+                        ui.text_edit_singleline(&mut package.device_manufacturer);
+                        ui.end_row();
+                        ui.label("Product Code");
+                        ui.text_edit_singleline(&mut package.device_product_code);
+                        ui.end_row();
+                    });
+                if ui.button("Add Device").clicked() {
+                    package.devices.push(SupportedDevice {
+                        manufacturer: std::mem::take(&mut package.device_manufacturer),
+                        name: std::mem::take(&mut package.device_name),
+                        product_code: std::mem::take(&mut package.device_product_code),
+                    });
                 }
             });
-        }
-        if let Some(index) = remove_device {
-            package.devices.remove(index);
-        }
-
-        ui.add_space(8.0);
-        ui.heading("Flash configuration");
-        ui.horizontal(|ui| {
-            ui.label("PIT file");
-            ui.text_edit_singleline(&mut package.pit_path);
+            if let Some(index) = remove_device {
+                package.devices.remove(index);
+            }
         });
-        ui.horizontal(|ui| {
-            ui.checkbox(&mut package.repartition, "Repartition");
-            ui.checkbox(&mut package.no_reboot, "Do not reboot");
-        });
-        ui.label("Map each numeric partition ID to a firmware image file.");
-        egui::Grid::new("partition-input-grid")
-            .num_columns(2)
-            .spacing([12.0, 6.0])
-            .show(ui, |ui| {
-                ui.label("Partition ID");
-                ui.text_edit_singleline(&mut package.new_partition_id);
-                ui.end_row();
-                ui.label("File path");
-                ui.text_edit_singleline(&mut package.new_file_path);
-                ui.end_row();
-            });
-        if ui.button("Add partition file").clicked() {
-            package.files.push(PartitionFileInput {
-                partition_id: std::mem::take(&mut package.new_partition_id),
-                path: std::mem::take(&mut package.new_file_path),
-            });
-        }
-        let mut remove_file = None;
-        for (index, file) in package.files.iter().enumerate() {
-            ui.horizontal(|ui| {
-                ui.label(format!("Partition {} → {}", file.partition_id, file.path));
-                if ui.small_button("Remove").clicked() {
-                    remove_file = Some(index);
-                }
-            });
-        }
-        if let Some(index) = remove_file {
-            package.files.remove(index);
-        }
 
-        ui.add_space(8.0);
+        ui.add_space(6.0);
         ui.horizontal(|ui| {
             ui.label("Output .tar.gz");
             ui.text_edit_singleline(&mut package.output_path);
+            if ui
+                .add_enabled(!package.busy, egui::Button::new("Build"))
+                .clicked()
+            {
+                build_requested = true;
+            }
         });
-        if ui
-            .add_enabled(!package.busy, egui::Button::new("Create firmware package"))
-            .clicked()
-        {
-            build_requested = true;
-        }
         ui.label(&package.status);
         ui.colored_label(
             egui::Color32::GRAY,
-            "The output path must not already exist. Input files must be regular files, not symlinks; archive basenames must be unique.",
+            "The PIT, partition files, Repartition, and No Reboot settings come from the Flash tab. Existing output files are never overwritten.",
         );
     });
     build_requested

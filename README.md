@@ -43,7 +43,7 @@ The header shows both versions separately: the GUI/AppImage release version and 
 
 ## Create Package
 
-The **Create Package** tab builds the firmware package format used by the original Heimdall frontend. Enter firmware and platform metadata, one developer name per line, and at least one supported device (manufacturer, device name, and product code). Enter a PIT file path, set repartition/no-reboot as needed, and map each numeric partition ID to its firmware file path. Choose an output path for the `.tar.gz`.
+The **Create Package** tab follows the original frontend's grouped layout: firmware and platform fields across the top, developer details and optional URLs below, and supported-device and device-information panels at the bottom. Set the PIT, repartition/no-reboot options, and numeric partition/file mappings on the **Flash** tab first; Create Package becomes available once a PIT and at least one mapping are set. Enter an output path for the `.tar.gz`.
 
 The package contains a generated `firmware.xml`, the PIT, and the selected files at the archive root. Required values are validated; XML text is escaped; source files must be regular files and not symlinks; archive basenames must be unique; and an existing output file is never overwritten. The package builder does not flash a device.
 
