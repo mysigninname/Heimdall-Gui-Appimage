@@ -1250,7 +1250,12 @@ fn forward_output<R: BufRead>(reader: R, sender: Sender<ProcessEvent>) {
 }
 
 fn main() -> eframe::Result<()> {
-    let options = eframe::NativeOptions::default();
+    let options = eframe::NativeOptions {
+        viewport: egui::ViewportBuilder::default()
+            .with_inner_size([1180.0, 820.0])
+            .with_min_inner_size([960.0, 680.0]),
+        ..Default::default()
+    };
     eframe::run_native(
         &format!("Heimdall {}", app_version()),
         options,
@@ -1624,149 +1629,154 @@ fn render_utilities_tab(
 
 fn render_load_package_tab(ui: &mut egui::Ui, app: &mut HeimdallApp) -> Option<LoadPackageAction> {
     let mut action = None;
-    egui::ScrollArea::vertical().show(ui, |ui| {
-        ui.columns(2, |columns| {
-            columns[0].group(|ui| {
-                ui.heading("Heimdall Firmware Package");
-                ui.horizontal(|ui| {
-                    ui.add(
-                        egui::TextEdit::singleline(&mut app.package_path)
-                            .desired_width(f32::INFINITY)
-                            .hint_text("Select a Heimdall firmware package (*.gz)"),
-                    );
-                    if ui
-                        .add_enabled(
-                            !app.package_load_busy && !app.busy,
-                            egui::Button::new("Browse"),
-                        )
-                        .clicked()
-                    {
-                        action = Some(LoadPackageAction::Browse);
-                    }
-                });
-            });
-        });
-
-        ui.add_space(8.0);
-        ui.columns(2, |columns| {
-            columns[0].vertical(|ui| {
-                let package = app.loaded_package.as_ref();
-                ui.group(|ui| {
-                    ui.heading("Firmware Name");
-                    readonly_package_field(
-                        ui,
-                        package
-                            .map(|loaded| loaded.manifest.name.as_str())
-                            .unwrap_or(""),
-                    );
-                });
-                ui.group(|ui| {
-                    ui.heading("Version");
-                    readonly_package_field(
-                        ui,
-                        package
-                            .map(|loaded| loaded.manifest.version.as_str())
-                            .unwrap_or(""),
-                    );
-                });
-                ui.group(|ui| {
-                    ui.heading("Platform");
-                    let platform = package
-                        .map(|loaded| {
-                            format!(
-                                "{} ({})",
-                                loaded.manifest.platform_name, loaded.manifest.platform_version
-                            )
-                        })
-                        .unwrap_or_default();
-                    readonly_package_field(ui, &platform);
-                });
-                ui.group(|ui| {
-                    ui.heading("Developer(s)");
-                    let developers = package
-                        .map(|loaded| loaded.manifest.developers.join(", "))
-                        .unwrap_or_default();
-                    readonly_package_field(ui, &developers);
-                });
-                ui.group(|ui| {
-                    ui.heading("Supported Devices");
-                    egui::ScrollArea::vertical()
-                        .max_height(90.0)
-                        .show(ui, |ui| {
-                            if let Some(package) = package {
-                                for device in &package.manifest.devices {
-                                    ui.label(format!(
-                                        "{} {}: {}",
-                                        device.manufacturer, device.name, device.product_code
-                                    ));
-                                }
-                            }
-                        });
-                });
-            });
-
-            columns[1].vertical(|ui| {
-                let package = app.loaded_package.as_ref();
-                let available_height = ui.available_height();
-                let package_files_height = if available_height.is_finite() && available_height > 0.0
+    ui.columns(2, |columns| {
+        columns[0].group(|ui| {
+            ui.heading("Heimdall Firmware Package");
+            ui.horizontal(|ui| {
+                ui.add(
+                    egui::TextEdit::singleline(&mut app.package_path)
+                        .desired_width(f32::INFINITY)
+                        .hint_text("Select a Heimdall firmware package (*.gz)"),
+                );
+                if ui
+                    .add_enabled(
+                        !app.package_load_busy && !app.busy,
+                        egui::Button::new("Browse"),
+                    )
+                    .clicked()
                 {
-                    (available_height - 100.0).clamp(400.0, 700.0)
-                } else {
-                    500.0
-                };
-                ui.group(|ui| {
-                    ui.heading("Package Files");
-                    let mut contents = package
-                        .map(|package| {
-                            std::iter::once(format!("PIT: {}", package.manifest.pit_filename))
-                                .chain(
-                                    package
-                                        .manifest
-                                        .files
-                                        .iter()
-                                        .map(|file| format!("{} — {}", file.id, file.filename)),
+                    action = Some(LoadPackageAction::Browse);
+                }
+            });
+        });
+    });
+
+    ui.add_space(8.0);
+    ui.columns(2, |columns| {
+        columns[0].vertical(|ui| {
+            let package = app.loaded_package.as_ref();
+            ui.group(|ui| {
+                ui.heading("Firmware Name");
+                readonly_package_field(
+                    ui,
+                    package
+                        .map(|loaded| loaded.manifest.name.as_str())
+                        .unwrap_or(""),
+                );
+            });
+            ui.group(|ui| {
+                ui.heading("Version");
+                readonly_package_field(
+                    ui,
+                    package
+                        .map(|loaded| loaded.manifest.version.as_str())
+                        .unwrap_or(""),
+                );
+            });
+            ui.group(|ui| {
+                ui.heading("Platform");
+                let platform = package
+                    .map(|loaded| {
+                        format!(
+                            "{} ({})",
+                            loaded.manifest.platform_name, loaded.manifest.platform_version
+                        )
+                    })
+                    .unwrap_or_default();
+                readonly_package_field(ui, &platform);
+            });
+            ui.group(|ui| {
+                ui.heading("Developer(s)");
+                let developers = package
+                    .map(|loaded| loaded.manifest.developers.join(", "))
+                    .unwrap_or_default();
+                readonly_package_field(ui, &developers);
+            });
+            let devices_height = (ui.available_height() - 42.0).max(80.0);
+            ui.group(|ui| {
+                ui.heading("Supported Devices");
+                let mut devices = package
+                    .map(|package| {
+                        package
+                            .manifest
+                            .devices
+                            .iter()
+                            .map(|device| {
+                                format!(
+                                    "{} — {} ({})",
+                                    device.manufacturer, device.name, device.product_code
                                 )
-                                .collect::<Vec<_>>()
-                                .join("\n")
-                        })
-                        .unwrap_or_default();
-                    ui.add(
-                        egui::TextEdit::multiline(&mut contents)
-                            .desired_width(f32::INFINITY)
-                            .min_size(egui::vec2(ui.available_width(), package_files_height))
-                            .hint_text("Package contents will appear here after loading.")
-                            .interactive(false),
-                    );
-                });
-                ui.group(|ui| {
-                    ui.checkbox(
-                        &mut app.package_repartition_recommended,
-                        "Repartition Recommended",
-                    );
-                    ui.checkbox(
-                        &mut app.package_no_reboot_recommended,
-                        "No Reboot Recommended",
-                    );
-                });
+                            })
+                            .collect::<Vec<_>>()
+                            .join("\n")
+                    })
+                    .unwrap_or_default();
+                ui.add(
+                    egui::TextEdit::multiline(&mut devices)
+                        .desired_width(f32::INFINITY)
+                        .min_size(egui::vec2(ui.available_width(), devices_height))
+                        .hint_text("Supported devices will appear here after loading.")
+                        .interactive(false),
+                );
             });
         });
 
-        ui.add_space(8.0);
-        ui.horizontal(|ui| {
-            if ui
-                .add_enabled(
-                    !app.package_load_busy && !app.busy && app.loaded_package.is_some(),
-                    egui::Button::new("Load / Customise"),
-                )
-                .clicked()
-            {
-                action = Some(LoadPackageAction::Customise);
-            }
-            if app.package_load_busy {
-                ui.spinner();
-            }
-            ui.label(&app.package_load_status);
+        columns[1].vertical(|ui| {
+            let package = app.loaded_package.as_ref();
+            let available_height = ui.available_height();
+            let package_files_height = (available_height - 125.0).max(80.0);
+            ui.group(|ui| {
+                ui.heading("Package Files");
+                let mut contents = package
+                    .map(|package| {
+                        std::iter::once(format!("PIT: {}", package.manifest.pit_filename))
+                            .chain(
+                                package
+                                    .manifest
+                                    .files
+                                    .iter()
+                                    .map(|file| format!("{} — {}", file.id, file.filename)),
+                            )
+                            .collect::<Vec<_>>()
+                            .join("\n")
+                    })
+                    .unwrap_or_default();
+                ui.add(
+                    egui::TextEdit::multiline(&mut contents)
+                        .desired_width(f32::INFINITY)
+                        .min_size(egui::vec2(ui.available_width(), package_files_height))
+                        .hint_text("Package contents will appear here after loading.")
+                        .interactive(false),
+                );
+            });
+            ui.group(|ui| {
+                ui.checkbox(
+                    &mut app.package_repartition_recommended,
+                    "Repartition Recommended",
+                );
+                ui.checkbox(
+                    &mut app.package_no_reboot_recommended,
+                    "No Reboot Recommended",
+                );
+            });
         });
+    });
+
+    ui.add_space(8.0);
+    ui.horizontal(|ui| {
+        if ui
+            .add_enabled(
+                !app.package_load_busy && !app.busy && app.loaded_package.is_some(),
+                egui::Button::new("Load / Customise"),
+            )
+            .clicked()
+        {
+            action = Some(LoadPackageAction::Customise);
+        }
+        if app.package_load_busy {
+            ui.spinner();
+        }
+        ui.label(&app.package_load_status);
     });
     action
 }
