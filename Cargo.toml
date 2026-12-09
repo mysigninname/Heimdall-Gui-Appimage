@@ -12,3 +12,5 @@ quick-xml = "0.41"
 rfd = { version = "0.15", default-features = false, features = ["async-std", "xdg-portal"] }
 tar = "0.4"
 tempfile = "3"
+url = "2"
+webbrowser = "1"

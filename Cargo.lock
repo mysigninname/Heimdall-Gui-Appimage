@@ -1234,6 +1234,8 @@ dependencies = [
  "rfd",
  "tar",
  "tempfile",
+ "url",
+ "webbrowser",
 ]
 
 [[package]]
