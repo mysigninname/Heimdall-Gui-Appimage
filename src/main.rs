@@ -117,6 +117,12 @@ enum AppTab {
     Utilities,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Appearance {
+    Light,
+    Dark,
+}
+
 #[derive(Clone, Copy)]
 enum LoadPackageAction {
     Browse,
@@ -213,6 +219,7 @@ struct HeimdallApp {
     arguments: String,
     output: String,
     status: String,
+    appearance: Appearance,
     resume_connection: bool,
     verbose_output: bool,
     about_open: bool,
@@ -253,6 +260,7 @@ impl Default for HeimdallApp {
             output: "Choose an action or run a Heimdall command. Output will appear here."
                 .to_owned(),
             status: "Ready".to_owned(),
+            appearance: Appearance::Light,
             resume_connection: false,
             verbose_output: false,
             about_open: false,
@@ -1765,7 +1773,10 @@ fn main() -> eframe::Result<()> {
     eframe::run_native(
         &format!("Heimdall {}", app_version()),
         options,
-        Box::new(|_creation_context| {
+        Box::new(|creation_context| {
+            creation_context
+                .egui_ctx
+                .set_visuals(egui::Visuals::light());
             let mut app = HeimdallApp::default();
             app.query_cli_metadata();
             Ok(Box::new(app))
@@ -1806,8 +1817,25 @@ impl eframe::App for HeimdallApp {
         });
 
         let mut open_donation_page = false;
+        let mut appearance_changed = false;
         egui::TopBottomPanel::top("main-menu").show(context, |ui| {
             ui.horizontal(|ui| {
+                ui.menu_button("Options", |ui| {
+                    ui.menu_button("Appearance", |ui| {
+                        if ui
+                            .radio_value(&mut self.appearance, Appearance::Light, "Light")
+                            .clicked()
+                        {
+                            appearance_changed = true;
+                        }
+                        if ui
+                            .radio_value(&mut self.appearance, Appearance::Dark, "Dark")
+                            .clicked()
+                        {
+                            appearance_changed = true;
+                        }
+                    });
+                });
                 ui.menu_button("Donate", |ui| {
                     if ui.button("Donate To Glass Echidna").clicked() {
                         open_donation_page = true;
@@ -1828,6 +1856,12 @@ impl eframe::App for HeimdallApp {
                 });
             });
         });
+        if appearance_changed {
+            context.set_visuals(match self.appearance {
+                Appearance::Light => egui::Visuals::light(),
+                Appearance::Dark => egui::Visuals::dark(),
+            });
+        }
         if open_donation_page {
             self.status = match webbrowser::open("http://www.glassechidna.com.au/donate/") {
                 Ok(()) => "Opened Glass Echidna's donation page.".to_owned(),
@@ -2957,7 +2991,7 @@ mod tests {
         build_utility_arguments, compose_arguments, flash_settings_valid, parse_arguments,
         parse_command_help, parse_firmware_manifest, parse_flash_progress, parse_pit_bytes,
         read_firmware_package, requires_flash_confirmation, validate_package_input, AppTab,
-        HeimdallApp, PackageForm, PackageInput, PartitionFileInput, SupportedDevice,
+        Appearance, HeimdallApp, PackageForm, PackageInput, PartitionFileInput, SupportedDevice,
         UtilityCommand,
     };
     use flate2::read::GzDecoder;
@@ -3029,6 +3063,11 @@ mod tests {
                 .to_string_lossy()
                 .into_owned(),
         }
+    }
+
+    #[test]
+    fn light_appearance_is_the_default() {
+        assert_eq!(HeimdallApp::default().appearance, Appearance::Light);
     }
 
     #[test]
