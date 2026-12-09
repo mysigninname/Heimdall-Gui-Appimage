@@ -1,0 +1,99 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+readonly HEIMDALL_VERSION="v1.4.2"
+readonly QUICK_SHARUN_COMMIT="502d9891fb18ba458862928bf0e167369b76d21e"
+readonly QUICK_SHARUN_URL="https://raw.githubusercontent.com/pkgforge-dev/Anylinux-AppImages/${QUICK_SHARUN_COMMIT}/useful-tools/quick-sharun.sh"
+
+ROOT_DIR="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")/.." && pwd)"
+OUTPUT_DIR="${OUTPUT_DIR:-$ROOT_DIR/dist}"
+WORK_DIR="$(mktemp -d)"
+APPDIR="$WORK_DIR/AppDir"
+
+cleanup() {
+  rm -rf -- "$WORK_DIR"
+}
+trap cleanup EXIT
+
+for command in cmake c++ make curl tar; do
+  if ! command -v "$command" >/dev/null 2>&1; then
+    printf 'Missing required build command: %s\n' "$command" >&2
+    exit 1
+  fi
+done
+
+if [[ "$(uname -m)" != "x86_64" ]]; then
+  printf 'This build currently supports x86_64 only (found %s).\n' "$(uname -m)" >&2
+  exit 1
+fi
+
+mkdir -p -- "$OUTPUT_DIR" "$WORK_DIR/output"
+
+source_archive="$WORK_DIR/heimdall.tar.gz"
+curl --fail --location --retry 3 \
+  "https://github.com/Benjamin-Dobell/Heimdall/archive/refs/tags/${HEIMDALL_VERSION}.tar.gz" \
+  --output "$source_archive"
+tar -xzf "$source_archive" -C "$WORK_DIR"
+source_dir="$(find "$WORK_DIR" -mindepth 1 -maxdepth 1 -type d -name 'Heimdall-*' -print -quit)"
+if [[ -z "$source_dir" ]]; then
+  printf 'Could not find extracted Heimdall %s source.\n' "$HEIMDALL_VERSION" >&2
+  exit 1
+fi
+
+cmake -S "$source_dir" -B "$WORK_DIR/build" \
+  -DCMAKE_BUILD_TYPE=Release \
+  -DDISABLE_FRONTEND=OFF
+cmake --build "$WORK_DIR/build" --parallel "$(nproc)"
+
+for binary in heimdall heimdall-frontend; do
+  if [[ ! -x "$WORK_DIR/build/bin/$binary" ]]; then
+    printf 'Expected build output is missing: %s\n' "$binary" >&2
+    exit 1
+  fi
+done
+
+mkdir -p -- "$APPDIR/bin" "$APPDIR/share/licenses/heimdall"
+install -m 755 "$WORK_DIR/build/bin/heimdall" "$APPDIR/bin/heimdall"
+install -m 755 "$WORK_DIR/build/bin/heimdall-frontend" "$APPDIR/bin/heimdall-frontend"
+install -m 644 "$source_dir/LICENSE" "$APPDIR/share/licenses/heimdall/LICENSE"
+
+cat > "$APPDIR/heimdall-frontend.desktop" <<'EOF'
+[Desktop Entry]
+Type=Application
+Name=Heimdall Frontend
+Comment=Flash Samsung Galaxy devices with Heimdall
+Exec=heimdall-frontend
+TryExec=heimdall-frontend
+Icon=heimdall-frontend
+Categories=Utility;
+Terminal=false
+EOF
+
+curl --fail --location --retry 3 "$QUICK_SHARUN_URL" \
+  --output "$WORK_DIR/quick-sharun"
+chmod 755 "$WORK_DIR/quick-sharun"
+
+# Sharun places AppDir/bin on PATH so the frontend can find the bundled CLI.
+APPDIR="$APPDIR" MAIN_BIN=heimdall-frontend DEPLOY_QT=1 DEPLOY_OPENGL=1 \
+  QT_DIR=qt5 "$WORK_DIR/quick-sharun" \
+  "$APPDIR/bin/heimdall-frontend" "$APPDIR/bin/heimdall"
+
+APPDIR="$APPDIR" OUTPATH="$WORK_DIR/output" "$WORK_DIR/quick-sharun" --make-appimage
+
+appimage="$(find "$WORK_DIR/output" -maxdepth 1 -type f -name '*.AppImage' -print -quit)"
+if [[ -z "$appimage" ]]; then
+  printf 'Sharun did not produce an AppImage.\n' >&2
+  exit 1
+fi
+mv -- "$appimage" "$OUTPUT_DIR/"
+appimage="$OUTPUT_DIR/${appimage##*/}"
+
+if [[ "${SKIP_GUI_SMOKE_TEST:-0}" != "1" ]]; then
+  if ! command -v xvfb-run >/dev/null 2>&1; then
+    printf 'xvfb-run is required for the GUI smoke test; install xvfb or set SKIP_GUI_SMOKE_TEST=1.\n' >&2
+    exit 1
+  fi
+  "$WORK_DIR/quick-sharun" --test "$appimage"
+fi
+
+printf 'Built AppImage: %s\n' "$appimage"
