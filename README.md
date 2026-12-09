@@ -41,6 +41,10 @@ The header shows both versions separately: the GUI/AppImage release version and 
 ./dist/*.AppImage heimdall version
 ```
 
+## Load Package
+
+The **Load Package** tab browses for Heimdall `.gz` firmware packages, reads `firmware.xml`, and displays the firmware name/version, platform, developers, supported devices, included files, and repartition/no-reboot recommendations. **Load / Customise** extracts the referenced PIT and images to a temporary directory, fills in the Flash tab's `--pit`, partition-ID arguments, and options, then switches to Flash for review. It does not start flashing; the existing typed `FLASH` confirmation is still required.
+
 ## Create Package
 
 The **Create Package** tab follows the original frontend's grouped layout: firmware and platform fields across the top, developer details and optional URLs below, and supported-device and device-information panels at the bottom. Set the PIT, repartition/no-reboot options, and numeric partition/file mappings on the **Flash** tab first; Create Package becomes available once a PIT and at least one mapping are set. Enter an output path for the `.tar.gz`.

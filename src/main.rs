@@ -26,6 +26,8 @@ enum MetadataEvent {
     Finished,
 }
 
+struct PackageLoadEvent(Result<LoadedFirmwarePackage, String>);
+
 #[derive(Clone)]
 struct CommandHelp {
     name: String,
@@ -74,11 +76,43 @@ struct PackagePlan {
     files: Vec<PackageFile>,
 }
 
-#[derive(PartialEq, Eq, Clone, Copy)]
+#[derive(Clone)]
+struct PackagePartition {
+    id: u32,
+    filename: String,
+}
+
+struct FirmwarePackageManifest {
+    name: String,
+    version: String,
+    platform_name: String,
+    platform_version: String,
+    developers: Vec<String>,
+    devices: Vec<SupportedDevice>,
+    pit_filename: String,
+    repartition: bool,
+    no_reboot: bool,
+    files: Vec<PackagePartition>,
+}
+
+struct LoadedFirmwarePackage {
+    path: PathBuf,
+    directory: tempfile::TempDir,
+    manifest: FirmwarePackageManifest,
+}
+
+#[derive(Debug, PartialEq, Eq, Clone, Copy)]
 enum AppTab {
+    LoadPackage,
     Cli,
     CreatePackage,
     Utilities,
+}
+
+#[derive(Clone, Copy)]
+enum LoadPackageAction {
+    Browse,
+    Customise,
 }
 
 struct PackageForm {
@@ -152,14 +186,22 @@ struct HeimdallApp {
     pending_flash: Option<Vec<String>>,
     flash_confirmation: String,
     package: PackageForm,
+    active_flash_directory: Option<tempfile::TempDir>,
     utility_pit_destination: String,
     utility_pit_file: String,
+    package_path: String,
+    loaded_package: Option<LoadedFirmwarePackage>,
+    package_load_receiver: Option<Receiver<PackageLoadEvent>>,
+    package_load_status: String,
+    package_load_busy: bool,
+    package_repartition_recommended: bool,
+    package_no_reboot_recommended: bool,
 }
 
 impl Default for HeimdallApp {
     fn default() -> Self {
         Self {
-            active_tab: AppTab::Cli,
+            active_tab: AppTab::LoadPackage,
             action: "detect".to_owned(),
             action_search: String::new(),
             arguments: String::new(),
@@ -175,8 +217,16 @@ impl Default for HeimdallApp {
             pending_flash: None,
             flash_confirmation: String::new(),
             package: PackageForm::default(),
+            active_flash_directory: None,
             utility_pit_destination: String::new(),
             utility_pit_file: String::new(),
+            package_path: String::new(),
+            loaded_package: None,
+            package_load_receiver: None,
+            package_load_status: "Browse for a Heimdall firmware package (.gz).".to_owned(),
+            package_load_busy: false,
+            package_repartition_recommended: false,
+            package_no_reboot_recommended: false,
         }
     }
 }
@@ -400,6 +450,109 @@ impl HeimdallApp {
                 Err(error) => error,
             };
         }
+    }
+
+    fn begin_package_load(&mut self, path: PathBuf) {
+        self.package_path = path.display().to_string();
+        self.loaded_package = None;
+        self.package_repartition_recommended = false;
+        self.package_no_reboot_recommended = false;
+        self.package_load_busy = true;
+        self.package_load_status = "Reading firmware package…".to_owned();
+
+        let (sender, receiver) = mpsc::channel();
+        self.package_load_receiver = Some(receiver);
+        thread::spawn(move || {
+            let result = read_firmware_package(&path);
+            let _ = sender.send(PackageLoadEvent(result));
+        });
+    }
+
+    fn receive_package_load(&mut self) {
+        let result = match self.package_load_receiver.as_ref() {
+            Some(receiver) => match receiver.try_recv() {
+                Ok(PackageLoadEvent(result)) => Some(result),
+                Err(TryRecvError::Empty) => None,
+                Err(TryRecvError::Disconnected) => Some(Err(
+                    "Package loading stopped before reporting a result.".to_owned(),
+                )),
+            },
+            None => None,
+        };
+        if let Some(result) = result {
+            self.package_load_busy = false;
+            self.package_load_receiver = None;
+            match result {
+                Ok(package) => {
+                    self.package_load_status =
+                        "Package loaded. Select Load / Customise to edit it on the Flash tab."
+                            .to_owned();
+                    self.package_path = package.path.display().to_string();
+                    self.package_repartition_recommended = package.manifest.repartition;
+                    self.package_no_reboot_recommended = package.manifest.no_reboot;
+                    self.loaded_package = Some(package);
+                }
+                Err(error) => {
+                    self.package_load_status = error;
+                }
+            }
+        }
+    }
+
+    fn load_package_for_customising(&mut self) -> Result<(), String> {
+        let package = self
+            .loaded_package
+            .as_ref()
+            .ok_or_else(|| "Browse for a valid Heimdall firmware package first.".to_owned())?;
+        let manifest = &package.manifest;
+        let package_directory = package.directory.path();
+        let flash_directory = tempfile::Builder::new()
+            .prefix("heimdall-flash-")
+            .tempdir()
+            .map_err(|error| format!("Could not create working firmware directory: {error}"))?;
+
+        let pit_source = package_directory.join(&manifest.pit_filename);
+        let pit_path = flash_directory.path().join(&manifest.pit_filename);
+        fs::copy(&pit_source, &pit_path)
+            .map_err(|error| format!("Could not stage PIT file for flashing: {error}"))?;
+        let mut files = Vec::with_capacity(manifest.files.len());
+        for file in &manifest.files {
+            let source = package_directory.join(&file.filename);
+            let staged_path = flash_directory.path().join(&file.filename);
+            fs::copy(&source, &staged_path).map_err(|error| {
+                format!(
+                    "Could not stage partition file '{}' for flashing: {error}",
+                    file.filename
+                )
+            })?;
+            files.push(PartitionFileInput {
+                partition_id: file.id.to_string(),
+                path: staged_path.display().to_string(),
+            });
+        }
+
+        self.package.pit_path = pit_path.display().to_string();
+        self.package.files = files;
+        self.package.repartition = self.package_repartition_recommended;
+        self.package.no_reboot = self.package_no_reboot_recommended;
+        self.active_flash_directory = Some(flash_directory);
+        self.active_tab = AppTab::Cli;
+        self.action = "flash".to_owned();
+        let mut arguments = vec!["--pit".to_owned(), self.package.pit_path.clone()];
+        if self.package.repartition {
+            arguments.push("--repartition".to_owned());
+        }
+        if self.package.no_reboot {
+            arguments.push("--no-reboot".to_owned());
+        }
+        for (file, mapped) in manifest.files.iter().zip(&self.package.files) {
+            arguments.push(format!("--{}", file.id));
+            arguments.push(mapped.path.clone());
+        }
+        self.arguments = arguments.join("\n");
+        self.status =
+            "Package loaded for customisation; review options before flashing.".to_owned();
+        Ok(())
     }
 }
 
@@ -723,6 +876,313 @@ fn build_firmware_package(plan: PackagePlan) -> Result<PathBuf, String> {
     Ok(output_path)
 }
 
+fn parse_firmware_manifest(xml: &str) -> Result<FirmwarePackageManifest, String> {
+    let mut reader = quick_xml::Reader::from_str(xml);
+    reader.config_mut().trim_text(false);
+    let mut elements = Vec::<String>::new();
+    let mut text = String::new();
+    let mut values = std::collections::HashMap::<String, Vec<String>>::new();
+    let mut found_root = false;
+
+    loop {
+        match reader.read_event() {
+            Ok(quick_xml::events::Event::Start(event)) => {
+                let name = std::str::from_utf8(event.name().as_ref())
+                    .map_err(|error| format!("Invalid XML element name: {error}"))?
+                    .to_owned();
+                if elements.is_empty() {
+                    if found_root || name != "firmware" {
+                        return Err(
+                            "Firmware XML must have one <firmware> root element.".to_owned()
+                        );
+                    }
+                    let mut format_version = None;
+                    for attribute in event.attributes() {
+                        let attribute = attribute
+                            .map_err(|error| format!("Invalid firmware.xml attribute: {error}"))?;
+                        if attribute.key.as_ref() == b"version" {
+                            format_version = Some(
+                                reader
+                                    .decoder()
+                                    .decode(attribute.value.as_ref())
+                                    .map_err(|error| {
+                                        format!("Invalid firmware.xml format version: {error}")
+                                    })?
+                                    .into_owned(),
+                            );
+                        }
+                    }
+                    let format_version = format_version
+                        .ok_or_else(|| "Firmware XML is missing its format version.".to_owned())?
+                        .parse::<u32>()
+                        .map_err(|_| "Firmware XML has a malformed format version.".to_owned())?;
+                    if format_version > 1 {
+                        return Err(format!(
+                            "Firmware package format version {format_version} is newer than supported version 1."
+                        ));
+                    }
+                    found_root = true;
+                }
+                elements.push(name);
+            }
+            Ok(quick_xml::events::Event::Text(event)) => {
+                let decoded = event
+                    .xml10_content()
+                    .map_err(|error| format!("Could not decode firmware.xml text: {error}"))?;
+                let value = quick_xml::escape::unescape(&decoded)
+                    .map_err(|error| format!("Invalid entity in firmware.xml: {error}"))?;
+                text.push_str(&value);
+            }
+            Ok(quick_xml::events::Event::CData(event)) => {
+                let decoded = event
+                    .decode()
+                    .map_err(|error| format!("Could not decode firmware.xml CDATA: {error}"))?;
+                text.push_str(&decoded);
+            }
+            Ok(quick_xml::events::Event::GeneralRef(event)) => {
+                let reference = event
+                    .decode()
+                    .map_err(|error| format!("Could not decode firmware.xml entity: {error}"))?;
+                let reference = format!("&{reference};");
+                let value = quick_xml::escape::unescape(&reference)
+                    .map_err(|error| format!("Invalid entity in firmware.xml: {error}"))?;
+                text.push_str(&value);
+            }
+            Ok(quick_xml::events::Event::End(_)) => {
+                if !elements.is_empty() {
+                    let value = text.trim().to_owned();
+                    if !value.is_empty() {
+                        values.entry(elements.join("/")).or_default().push(value);
+                    }
+                    text.clear();
+                    elements.pop();
+                }
+            }
+            Ok(quick_xml::events::Event::Empty(_)) => {}
+            Ok(quick_xml::events::Event::Eof) => break,
+            Ok(_) => {}
+            Err(error) => return Err(format!("Invalid firmware.xml: {error}")),
+        }
+    }
+    if !found_root || !elements.is_empty() {
+        return Err("Firmware XML is incomplete.".to_owned());
+    }
+
+    let first = |path: &str, label: &str| -> Result<String, String> {
+        values
+            .get(path)
+            .and_then(|values| values.first())
+            .map(|value| value.trim().to_owned())
+            .filter(|value| !value.is_empty())
+            .ok_or_else(|| format!("Firmware package is missing {label}."))
+    };
+    let bool_value = |path: &str, label: &str| -> Result<bool, String> {
+        match first(path, label)?.as_str() {
+            "1" | "true" => Ok(true),
+            "0" | "false" => Ok(false),
+            value => Err(format!(
+                "Firmware package has an invalid {label} value: {value}"
+            )),
+        }
+    };
+
+    let name = first("firmware/name", "firmware name")?;
+    let version = first("firmware/version", "firmware version")?;
+    let platform_name = first("firmware/platform/name", "platform name")?;
+    let platform_version = first("firmware/platform/version", "platform version")?;
+    let pit_filename = first("firmware/pit", "PIT filename")?;
+    validate_archive_filename(&pit_filename, "PIT filename")?;
+
+    let developers = values
+        .get("firmware/developers/name")
+        .cloned()
+        .unwrap_or_default();
+    if developers.is_empty() {
+        return Err("Firmware package is missing developer information.".to_owned());
+    }
+
+    let mut devices = Vec::new();
+    if let Some(device_names) = values.get("firmware/devices/device/name") {
+        for (index, device_name) in device_names.iter().enumerate() {
+            let indexed_value = |path: &str, label: &str| -> Result<String, String> {
+                values
+                    .get(path)
+                    .and_then(|values| values.get(index))
+                    .map(|value| value.trim().to_owned())
+                    .filter(|value| !value.is_empty())
+                    .ok_or_else(|| format!("Firmware package is missing device {label}."))
+            };
+            devices.push(SupportedDevice {
+                manufacturer: indexed_value(
+                    "firmware/devices/device/manufacturer",
+                    "manufacturer",
+                )?,
+                product_code: indexed_value("firmware/devices/device/product", "product code")?,
+                name: device_name.trim().to_owned(),
+            });
+        }
+    }
+    if devices.is_empty() {
+        return Err("Firmware package is missing supported devices.".to_owned());
+    }
+
+    let ids = values
+        .get("firmware/files/file/id")
+        .cloned()
+        .unwrap_or_default();
+    let filenames = values
+        .get("firmware/files/file/filename")
+        .cloned()
+        .unwrap_or_default();
+    if ids.is_empty() || ids.len() != filenames.len() {
+        return Err("Firmware package has an incomplete partition/file mapping.".to_owned());
+    }
+    let mut files = Vec::with_capacity(ids.len());
+    let mut seen_ids = std::collections::HashSet::new();
+    let mut seen_filenames = std::collections::HashSet::new();
+    for (id, filename) in ids.iter().zip(filenames) {
+        let id = id
+            .trim()
+            .parse::<u32>()
+            .map_err(|_| format!("Firmware package has invalid partition ID: {id}"))?;
+        let filename = filename.trim().to_owned();
+        validate_archive_filename(&filename, "partition filename")?;
+        if !seen_ids.insert(id) || !seen_filenames.insert(filename.clone()) {
+            return Err("Firmware package has duplicate partition IDs or filenames.".to_owned());
+        }
+        files.push(PackagePartition { id, filename });
+    }
+    if seen_filenames.contains(&pit_filename) || seen_filenames.contains("firmware.xml") {
+        return Err("Firmware package contains duplicate or reserved filenames.".to_owned());
+    }
+
+    Ok(FirmwarePackageManifest {
+        name,
+        version,
+        platform_name,
+        platform_version,
+        developers,
+        devices,
+        pit_filename,
+        repartition: bool_value("firmware/repartition", "repartition")?,
+        no_reboot: bool_value("firmware/noreboot", "no-reboot")?,
+        files,
+    })
+}
+
+fn validate_archive_filename(filename: &str, label: &str) -> Result<(), String> {
+    let path = Path::new(filename);
+    let mut components = path.components();
+    if filename.is_empty()
+        || !matches!(components.next(), Some(std::path::Component::Normal(_)))
+        || components.next().is_some()
+        || filename == "firmware.xml"
+    {
+        return Err(format!(
+            "Firmware package has an unsafe {label}: {filename}"
+        ));
+    }
+    Ok(())
+}
+
+fn read_firmware_package(path: &Path) -> Result<LoadedFirmwarePackage, String> {
+    if !path
+        .extension()
+        .and_then(|extension| extension.to_str())
+        .is_some_and(|extension| extension.eq_ignore_ascii_case("gz"))
+    {
+        return Err("Select a Heimdall firmware package with a .gz extension.".to_owned());
+    }
+
+    let input = File::open(path).map_err(|error| {
+        format!(
+            "Could not open firmware package '{}': {error}",
+            path.display()
+        )
+    })?;
+    let directory = tempfile::Builder::new()
+        .prefix("heimdall-package-")
+        .tempdir()
+        .map_err(|error| format!("Could not create temporary package directory: {error}"))?;
+    let mut archive = tar::Archive::new(flate2::read::GzDecoder::new(input));
+    let mut seen_names = std::collections::HashSet::new();
+    for entry in archive
+        .entries()
+        .map_err(|error| format!("Could not read package TAR archive: {error}"))?
+    {
+        let mut entry = entry.map_err(|error| format!("Invalid package TAR entry: {error}"))?;
+        if !entry.header().entry_type().is_file() {
+            return Err("Firmware packages may contain only regular files.".to_owned());
+        }
+        let entry_path = entry
+            .path()
+            .map_err(|error| format!("Invalid package filename: {error}"))?
+            .into_owned();
+        let filename = entry_path
+            .file_name()
+            .and_then(|filename| filename.to_str())
+            .ok_or_else(|| "Firmware package contains a non-UTF-8 filename.".to_owned())?
+            .to_owned();
+        if filename != "firmware.xml" {
+            validate_archive_filename(&filename, "archive filename")?;
+        }
+        if entry_path.components().count() != 1 {
+            return Err(
+                "Firmware package entries must be flat (no directories or paths).".to_owned(),
+            );
+        }
+        if !seen_names.insert(filename.clone()) {
+            return Err(format!(
+                "Firmware package contains duplicate file: {filename}"
+            ));
+        }
+        let size = entry
+            .header()
+            .size()
+            .map_err(|error| format!("Invalid size for package file '{filename}': {error}"))?;
+        if size > 8 * 1024 * 1024 * 1024 {
+            return Err(format!(
+                "Package file '{filename}' exceeds the 8 GiB size limit."
+            ));
+        }
+        if filename == "firmware.xml" && size > 1024 * 1024 {
+            return Err("firmware.xml exceeds the 1 MiB size limit.".to_owned());
+        }
+
+        let output_path = directory.path().join(&filename);
+        let mut output = OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&output_path)
+            .map_err(|error| format!("Could not extract package file '{filename}': {error}"))?;
+        io::copy(&mut entry, &mut output)
+            .map_err(|error| format!("Could not extract package file '{filename}': {error}"))?;
+    }
+
+    if !seen_names.contains("firmware.xml") {
+        return Err("Firmware package does not contain firmware.xml.".to_owned());
+    }
+    let xml_path = directory.path().join("firmware.xml");
+    let xml = fs::read_to_string(&xml_path)
+        .map_err(|error| format!("Could not read firmware.xml: {error}"))?;
+    let manifest = parse_firmware_manifest(&xml)?;
+    for required_file in std::iter::once(manifest.pit_filename.as_str())
+        .chain(manifest.files.iter().map(|file| file.filename.as_str()))
+    {
+        if !seen_names.contains(required_file) {
+            return Err(format!(
+                "Firmware package is missing referenced file '{required_file}'."
+            ));
+        }
+    }
+
+    Ok(LoadedFirmwarePackage {
+        path: path.to_owned(),
+        directory,
+        manifest,
+    })
+}
+
 fn parse_command_help(input: &str) -> Vec<CommandHelp> {
     let mut commands = Vec::new();
     let mut current: Option<CommandHelp> = None;
@@ -807,7 +1267,12 @@ impl eframe::App for HeimdallApp {
         self.receive_metadata();
         self.receive_process_events();
         self.receive_package_events();
-        if self.busy || self.package.busy || self.metadata_receiver.is_some() {
+        self.receive_package_load();
+        if self.busy
+            || self.package.busy
+            || self.package_load_busy
+            || self.metadata_receiver.is_some()
+        {
             context.request_repaint_after(std::time::Duration::from_millis(100));
         }
 
@@ -822,7 +1287,7 @@ impl eframe::App for HeimdallApp {
                 ));
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                     ui.label(&self.status);
-                    if self.busy || self.package.busy {
+                    if self.busy || self.package.busy || self.package_load_busy {
                         ui.spinner();
                     }
                 });
@@ -862,10 +1327,17 @@ impl eframe::App for HeimdallApp {
 
         let mut start_package_build = false;
         let mut utility_command = None;
+        let mut load_package_action = None;
         let package_tab_enabled =
             !self.package.pit_path.trim().is_empty() && !self.package.files.is_empty();
         egui::CentralPanel::default().show(context, |ui| {
             ui.horizontal(|ui| {
+                if ui
+                    .selectable_label(self.active_tab == AppTab::LoadPackage, "Load Package")
+                    .clicked()
+                {
+                    self.active_tab = AppTab::LoadPackage;
+                }
                 if ui
                     .selectable_label(self.active_tab == AppTab::Cli, "Flash")
                     .clicked()
@@ -891,7 +1363,9 @@ impl eframe::App for HeimdallApp {
             });
             ui.separator();
 
-            if self.active_tab == AppTab::Cli {
+            if self.active_tab == AppTab::LoadPackage {
+                load_package_action = render_load_package_tab(ui, self);
+            } else if self.active_tab == AppTab::Cli {
                 ui.add_space(8.0);
                 ui.horizontal(|ui| {
                     let detect = ui.add_enabled(
@@ -1009,6 +1483,22 @@ impl eframe::App for HeimdallApp {
         }
         if let Some(arguments) = utility_command {
             self.run(arguments);
+        }
+        match load_package_action {
+            Some(LoadPackageAction::Browse) => {
+                if let Some(path) = rfd::FileDialog::new()
+                    .add_filter("Heimdall Firmware Package", &["gz"])
+                    .pick_file()
+                {
+                    self.begin_package_load(path);
+                }
+            }
+            Some(LoadPackageAction::Customise) => {
+                if let Err(error) = self.load_package_for_customising() {
+                    self.package_load_status = error;
+                }
+            }
+            None => {}
         }
 
         if self.pending_flash.is_some() {
@@ -1130,6 +1620,149 @@ fn render_utilities_tab(
             });
     });
     command
+}
+
+fn render_load_package_tab(ui: &mut egui::Ui, app: &mut HeimdallApp) -> Option<LoadPackageAction> {
+    let mut action = None;
+    egui::ScrollArea::vertical().show(ui, |ui| {
+        ui.columns(2, |columns| {
+            columns[0].group(|ui| {
+                ui.heading("Heimdall Firmware Package");
+                ui.horizontal(|ui| {
+                    ui.add(
+                        egui::TextEdit::singleline(&mut app.package_path)
+                            .desired_width(f32::INFINITY)
+                            .hint_text("Select a Heimdall firmware package (*.gz)"),
+                    );
+                    if ui
+                        .add_enabled(
+                            !app.package_load_busy && !app.busy,
+                            egui::Button::new("Browse"),
+                        )
+                        .clicked()
+                    {
+                        action = Some(LoadPackageAction::Browse);
+                    }
+                });
+            });
+        });
+
+        ui.add_space(8.0);
+        ui.columns(2, |columns| {
+            columns[0].vertical(|ui| {
+                let package = app.loaded_package.as_ref();
+                ui.group(|ui| {
+                    ui.heading("Firmware Name");
+                    readonly_package_field(
+                        ui,
+                        package
+                            .map(|loaded| loaded.manifest.name.as_str())
+                            .unwrap_or(""),
+                    );
+                });
+                ui.horizontal(|ui| {
+                    ui.group(|ui| {
+                        ui.heading("Version");
+                        readonly_package_field(
+                            ui,
+                            package
+                                .map(|loaded| loaded.manifest.version.as_str())
+                                .unwrap_or(""),
+                        );
+                    });
+                    ui.group(|ui| {
+                        ui.heading("Platform");
+                        let platform = package
+                            .map(|loaded| {
+                                format!(
+                                    "{} ({})",
+                                    loaded.manifest.platform_name, loaded.manifest.platform_version
+                                )
+                            })
+                            .unwrap_or_default();
+                        readonly_package_field(ui, &platform);
+                    });
+                });
+                ui.group(|ui| {
+                    ui.heading("Developer(s)");
+                    let developers = package
+                        .map(|loaded| loaded.manifest.developers.join(", "))
+                        .unwrap_or_default();
+                    readonly_package_field(ui, &developers);
+                });
+                ui.group(|ui| {
+                    ui.heading("Supported Devices");
+                    egui::ScrollArea::vertical()
+                        .max_height(90.0)
+                        .show(ui, |ui| {
+                            if let Some(package) = package {
+                                for device in &package.manifest.devices {
+                                    ui.label(format!(
+                                        "{} {}: {}",
+                                        device.manufacturer, device.name, device.product_code
+                                    ));
+                                }
+                            }
+                        });
+                });
+            });
+
+            columns[1].vertical(|ui| {
+                let package = app.loaded_package.as_ref();
+                ui.group(|ui| {
+                    ui.heading("Package Files");
+                    egui::ScrollArea::vertical()
+                        .max_height(260.0)
+                        .show(ui, |ui| {
+                            if let Some(package) = package {
+                                ui.label(format!("PIT: {}", package.manifest.pit_filename));
+                                ui.separator();
+                                for file in &package.manifest.files {
+                                    ui.label(format!("{} — {}", file.id, file.filename));
+                                }
+                            }
+                        });
+                });
+                ui.group(|ui| {
+                    ui.checkbox(
+                        &mut app.package_repartition_recommended,
+                        "Repartition Recommended",
+                    );
+                    ui.checkbox(
+                        &mut app.package_no_reboot_recommended,
+                        "No Reboot Recommended",
+                    );
+                });
+            });
+        });
+
+        ui.add_space(8.0);
+        ui.horizontal(|ui| {
+            if ui
+                .add_enabled(
+                    !app.package_load_busy && !app.busy && app.loaded_package.is_some(),
+                    egui::Button::new("Load / Customise"),
+                )
+                .clicked()
+            {
+                action = Some(LoadPackageAction::Customise);
+            }
+            if app.package_load_busy {
+                ui.spinner();
+            }
+            ui.label(&app.package_load_status);
+        });
+    });
+    action
+}
+
+fn readonly_package_field(ui: &mut egui::Ui, value: &str) {
+    let mut value = value.to_owned();
+    ui.add(
+        egui::TextEdit::singleline(&mut value)
+            .desired_width(f32::INFINITY)
+            .interactive(false),
+    );
 }
 
 fn render_flash_configuration(ui: &mut egui::Ui, package: &mut PackageForm) {
@@ -1323,7 +1956,8 @@ fn render_package_form(ui: &mut egui::Ui, package: &mut PackageForm) -> bool {
 mod tests {
     use super::{
         build_firmware_package, compose_arguments, parse_arguments, parse_command_help,
-        requires_flash_confirmation, validate_package_input, PackageInput, PartitionFileInput,
+        parse_firmware_manifest, read_firmware_package, requires_flash_confirmation,
+        validate_package_input, AppTab, HeimdallApp, PackageInput, PartitionFileInput,
         SupportedDevice,
     };
     use flate2::read::GzDecoder;
@@ -1510,6 +2144,92 @@ mod tests {
             b"image-data"
         );
         fs::remove_dir_all(directory).expect("test files should be cleaned up");
+    }
+
+    #[test]
+    fn loads_package_metadata_and_extracts_files_for_flash_setup() {
+        let directory = package_test_dir();
+        let plan = validate_package_input(&valid_package_input(&directory))
+            .expect("valid package should pass validation");
+        let package_path =
+            build_firmware_package(plan).expect("firmware archive should be created");
+        let loaded =
+            read_firmware_package(&package_path).expect("valid firmware archive should load");
+
+        assert_eq!(loaded.manifest.name, "Firmware & <test>");
+        assert_eq!(loaded.manifest.version, "1.0");
+        assert_eq!(loaded.manifest.platform_name, "Android");
+        assert_eq!(loaded.manifest.platform_version, "14");
+        assert_eq!(loaded.manifest.developers, vec!["Example Developer"]);
+        assert_eq!(loaded.manifest.devices.len(), 1);
+        assert_eq!(loaded.manifest.devices[0].product_code, "EX-1");
+        assert_eq!(loaded.manifest.pit_filename, "layout.pit");
+        assert_eq!(loaded.manifest.files[0].id, 42);
+        assert_eq!(loaded.manifest.files[0].filename, "system.img");
+        assert_eq!(
+            fs::read(loaded.directory.path().join("layout.pit")).expect("PIT should be extracted"),
+            b"pit-data"
+        );
+        assert_eq!(
+            fs::read(loaded.directory.path().join("system.img"))
+                .expect("mapped image should be extracted"),
+            b"image-data"
+        );
+        drop(loaded);
+        fs::remove_dir_all(directory).expect("test files should be cleaned up");
+    }
+
+    #[test]
+    fn load_customise_prepares_cli_flash_arguments_without_running_them() {
+        let directory = package_test_dir();
+        let mut input = valid_package_input(&directory);
+        input.repartition = true;
+        input.no_reboot = true;
+        let plan = validate_package_input(&input).expect("valid package should pass validation");
+        let package_path =
+            build_firmware_package(plan).expect("firmware archive should be created");
+        let loaded =
+            read_firmware_package(&package_path).expect("valid firmware archive should load");
+        let mut app = HeimdallApp {
+            package_repartition_recommended: loaded.manifest.repartition,
+            package_no_reboot_recommended: loaded.manifest.no_reboot,
+            loaded_package: Some(loaded),
+            ..HeimdallApp::default()
+        };
+
+        app.load_package_for_customising()
+            .expect("package should prepare flash settings");
+
+        assert_eq!(app.active_tab, AppTab::Cli);
+        assert_eq!(app.action, "flash");
+        let arguments = super::compose_arguments(&app.action, &app.arguments);
+        assert_eq!(arguments[0], "flash");
+        assert!(arguments.contains(&"--pit".to_owned()));
+        assert!(arguments.contains(&"--repartition".to_owned()));
+        assert!(arguments.contains(&"--no-reboot".to_owned()));
+        assert!(arguments.contains(&"--42".to_owned()));
+        assert_eq!(app.package.files.len(), 1);
+        assert!(PathBuf::from(&app.package.files[0].path).is_file());
+        assert!(!app.busy);
+        drop(app);
+        fs::remove_dir_all(directory).expect("test files should be cleaned up");
+    }
+
+    #[test]
+    fn rejects_package_manifest_with_unsafe_archive_paths() {
+        let manifest = r#"<?xml version="1.0"?>
+            <firmware version="1">
+              <name>Test</name><version>1</version>
+              <platform><name>Android</name><version>14</version></platform>
+              <developers><name>Dev</name></developers>
+              <devices><device><manufacturer>Example</manufacturer><product>EX</product><name>Device</name></device></devices>
+              <pit>../layout.pit</pit><repartition>0</repartition><noreboot>0</noreboot>
+              <files><file><id>42</id><filename>system.img</filename></file></files>
+            </firmware>"#;
+        assert!(parse_firmware_manifest(manifest)
+            .err()
+            .expect("traversal path must be rejected")
+            .contains("unsafe PIT filename"));
     }
 
     #[test]
