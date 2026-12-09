@@ -47,6 +47,10 @@ The header shows both versions separately: the GUI/AppImage release version and 
 
 The **Flash** tab parses a selected PIT before enabling Repartition or partition mapping. Add a partition, choose its PIT name, then browse for its image; the Partitions (Files) list tracks each mapping. Its rows can be selected to edit or remove that mapping. **Start**, **No Reboot**, and the Flash-tab **Resume Connection** option remain disabled until a valid PIT and at least one existing partition file are configured. Start assembles the Heimdall arguments and retains the typed `FLASH` confirmation. The Status panel shows Heimdall output, its current status, and parsed upload progress. The complete raw CLI action and output controls remain available under **Advanced CLI command and output**.
 
+## Utilities
+
+The **Detect Device** indicator becomes selected only after Heimdall successfully detects a device in download mode. **Download PIT** requires a destination chosen with **Save As**. **Print PIT** defaults to **Device**; choosing **Local File** enables its PIT-file **Browse** button, and Print stays disabled until a file is chosen. The `?` buttons explain each operation.
+
 ## Load Package
 
 The **Load Package** tab browses for Heimdall `.gz` firmware packages, reads `firmware.xml`, and displays the firmware name/version, platform, developers, supported devices, included files, and repartition/no-reboot recommendations. The recommendation options become editable after a package has loaded successfully and start with the values from its manifest. **Developer Homepage** opens the package's optional homepage URL in the system browser when it is a valid HTTP(S) link. **Load / Customise** extracts the referenced PIT and images to a temporary directory, fills in the Flash tab's `--pit`, partition-ID arguments, and options, then switches to Flash for review. It does not start flashing; the existing typed `FLASH` confirmation is still required.

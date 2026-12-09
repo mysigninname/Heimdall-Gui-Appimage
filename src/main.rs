@@ -133,6 +133,24 @@ enum FlashFormAction {
     StartFlash,
 }
 
+#[derive(Clone, Copy)]
+enum UtilitiesAction {
+    DetectDevice,
+    ClosePcScreen,
+    ChoosePitDestination,
+    DownloadPit,
+    BrowsePrintPit,
+    PrintPit,
+}
+
+enum UtilityCommand {
+    DetectDevice,
+    ClosePcScreen,
+    DownloadPit(PathBuf),
+    PrintPitDevice,
+    PrintPitFile(PathBuf),
+}
+
 struct PackageForm {
     firmware_name: String,
     firmware_version: String,
@@ -200,6 +218,7 @@ struct HeimdallApp {
     about_open: bool,
     busy: bool,
     receiver: Option<Receiver<ProcessEvent>>,
+    process_command: Option<String>,
     metadata_receiver: Option<Receiver<MetadataEvent>>,
     commands: Vec<CommandHelp>,
     cli_version: Option<String>,
@@ -210,6 +229,8 @@ struct HeimdallApp {
     active_flash_directory: Option<tempfile::TempDir>,
     utility_pit_destination: String,
     utility_pit_file: String,
+    print_pit_from_device: bool,
+    device_detected: bool,
     package_path: String,
     loaded_package: Option<LoadedFirmwarePackage>,
     package_load_receiver: Option<Receiver<PackageLoadEvent>>,
@@ -237,6 +258,7 @@ impl Default for HeimdallApp {
             about_open: false,
             busy: false,
             receiver: None,
+            process_command: None,
             metadata_receiver: None,
             commands: Vec::new(),
             cli_version: None,
@@ -247,6 +269,8 @@ impl Default for HeimdallApp {
             active_flash_directory: None,
             utility_pit_destination: String::new(),
             utility_pit_file: String::new(),
+            print_pit_from_device: true,
+            device_detected: false,
             package_path: String::new(),
             loaded_package: None,
             package_load_receiver: None,
@@ -280,9 +304,16 @@ impl HeimdallApp {
 
     fn start_process(&mut self, arguments: Vec<String>) {
         self.running_flash = arguments.first().map(String::as_str) == Some("flash");
+        self.process_command = arguments.first().cloned();
         if self.running_flash {
             self.flash_progress = 0;
             self.flash_output_tail.clear();
+        }
+        if matches!(
+            self.process_command.as_deref(),
+            Some("detect" | "download-pit")
+        ) {
+            self.device_detected = false;
         }
         let binary = env::var_os("HEIMDALL_BIN").unwrap_or_else(|| "heimdall".into());
         let (sender, receiver) = mpsc::channel();
@@ -457,13 +488,26 @@ impl HeimdallApp {
                 }
                 ProcessEvent::Finished { success, code } => {
                     self.busy = false;
-                    if self.running_flash && success {
-                        self.flash_progress = 100;
-                        if self.package.no_reboot {
-                            self.resume_connection = true;
+                    if self.process_command.as_deref() == Some("detect") {
+                        self.device_detected = success;
+                    }
+                    if success {
+                        match self.process_command.as_deref() {
+                            Some("detect" | "close-pc-screen") => {
+                                self.resume_connection = false;
+                            }
+                            Some("download-pit" | "print-pit") => {
+                                self.resume_connection = true;
+                            }
+                            _ => {}
                         }
                     }
+                    if self.running_flash && success {
+                        self.flash_progress = 100;
+                        self.resume_connection = self.package.no_reboot;
+                    }
                     self.running_flash = false;
+                    self.process_command = None;
                     self.status = match (success, code) {
                         (true, Some(code)) => format!("Completed successfully (exit {code})"),
                         (false, Some(code)) => format!("Failed (exit {code})"),
@@ -911,6 +955,19 @@ fn archive_basename(path: &Path, label: &str) -> Result<String, String> {
         .to_owned();
     validate_xml_text(&basename, "Archive filename")?;
     Ok(basename)
+}
+
+fn add_pit_extension(mut path: PathBuf) -> PathBuf {
+    let has_pit_extension = path
+        .extension()
+        .and_then(|extension| extension.to_str())
+        .is_some_and(|extension| extension.eq_ignore_ascii_case("pit"));
+    if !has_pit_extension {
+        let mut filename = path.file_name().unwrap_or_default().to_os_string();
+        filename.push(".pit");
+        path.set_file_name(filename);
+    }
+    path
 }
 
 fn parse_pit_file(path: &Path) -> Result<Vec<PitPartition>, String> {
@@ -1603,6 +1660,64 @@ fn apply_flash_preferences(arguments: &mut Vec<String>, resume: bool, verbose: b
     }
 }
 
+fn build_utility_arguments(command: UtilityCommand, resume: bool, verbose: bool) -> Vec<String> {
+    let mut arguments = match command {
+        UtilityCommand::DetectDevice => {
+            let mut arguments = vec!["detect".to_owned()];
+            if verbose {
+                arguments.push("--verbose".to_owned());
+            }
+            arguments
+        }
+        UtilityCommand::ClosePcScreen => {
+            let mut arguments = vec!["close-pc-screen".to_owned()];
+            append_utility_preferences(&mut arguments, resume, verbose);
+            arguments
+        }
+        UtilityCommand::DownloadPit(path) => {
+            let mut arguments = vec![
+                "download-pit".to_owned(),
+                "--output".to_owned(),
+                path.display().to_string(),
+                "--no-reboot".to_owned(),
+            ];
+            append_utility_preferences(&mut arguments, resume, verbose);
+            arguments
+        }
+        UtilityCommand::PrintPitDevice => {
+            let mut arguments = vec![
+                "print-pit".to_owned(),
+                "--stdout-errors".to_owned(),
+                "--no-reboot".to_owned(),
+            ];
+            append_utility_preferences(&mut arguments, resume, verbose);
+            return arguments;
+        }
+        UtilityCommand::PrintPitFile(path) => {
+            let mut arguments = vec![
+                "print-pit".to_owned(),
+                "--file".to_owned(),
+                path.display().to_string(),
+                "--stdout-errors".to_owned(),
+                "--no-reboot".to_owned(),
+            ];
+            append_utility_preferences(&mut arguments, resume, verbose);
+            return arguments;
+        }
+    };
+    arguments.push("--stdout-errors".to_owned());
+    arguments
+}
+
+fn append_utility_preferences(arguments: &mut Vec<String>, resume: bool, verbose: bool) {
+    if resume {
+        arguments.push("--resume".to_owned());
+    }
+    if verbose {
+        arguments.push("--verbose".to_owned());
+    }
+}
+
 fn requires_flash_confirmation(arguments: &[String]) -> bool {
     arguments.first().is_some_and(|command| command == "flash")
 }
@@ -1752,7 +1867,7 @@ impl eframe::App for HeimdallApp {
         }
 
         let mut start_package_build = false;
-        let mut utility_command = None;
+        let mut utilities_action = None;
         let mut load_package_action = None;
         let mut flash_form_action = None;
         let package_tab_enabled =
@@ -1902,11 +2017,13 @@ impl eframe::App for HeimdallApp {
                 if self.active_tab == AppTab::CreatePackage {
                     start_package_build = render_package_form(ui, &mut self.package);
                 } else {
-                    utility_command = render_utilities_tab(
+                    utilities_action = render_utilities_tab(
                         ui,
                         self.busy,
-                        &mut self.utility_pit_destination,
-                        &mut self.utility_pit_file,
+                        &self.utility_pit_destination,
+                        &self.utility_pit_file,
+                        &mut self.print_pit_from_device,
+                        self.device_detected,
                         &mut self.output,
                     );
                 }
@@ -1937,8 +2054,52 @@ impl eframe::App for HeimdallApp {
         if start_package_build {
             self.start_package_build();
         }
-        if let Some(arguments) = utility_command {
-            self.run(arguments);
+        match utilities_action {
+            Some(UtilitiesAction::DetectDevice) => self.run(build_utility_arguments(
+                UtilityCommand::DetectDevice,
+                self.resume_connection,
+                self.verbose_output,
+            )),
+            Some(UtilitiesAction::ClosePcScreen) => self.run(build_utility_arguments(
+                UtilityCommand::ClosePcScreen,
+                self.resume_connection,
+                self.verbose_output,
+            )),
+            Some(UtilitiesAction::ChoosePitDestination) => {
+                if let Some(path) = rfd::FileDialog::new()
+                    .add_filter("PIT files", &["pit"])
+                    .set_file_name("device.pit")
+                    .save_file()
+                {
+                    self.utility_pit_destination = add_pit_extension(path).display().to_string();
+                }
+            }
+            Some(UtilitiesAction::DownloadPit) => self.run(build_utility_arguments(
+                UtilityCommand::DownloadPit(PathBuf::from(self.utility_pit_destination.trim())),
+                self.resume_connection,
+                self.verbose_output,
+            )),
+            Some(UtilitiesAction::BrowsePrintPit) => {
+                if let Some(path) = rfd::FileDialog::new()
+                    .add_filter("PIT files", &["pit"])
+                    .pick_file()
+                {
+                    self.utility_pit_file = path.display().to_string();
+                }
+            }
+            Some(UtilitiesAction::PrintPit) => {
+                let command = if self.print_pit_from_device {
+                    UtilityCommand::PrintPitDevice
+                } else {
+                    UtilityCommand::PrintPitFile(PathBuf::from(self.utility_pit_file.trim()))
+                };
+                self.run(build_utility_arguments(
+                    command,
+                    self.resume_connection,
+                    self.verbose_output,
+                ));
+            }
+            None => {}
         }
         match flash_form_action {
             Some(FlashFormAction::BrowsePit) => {
@@ -2029,86 +2190,135 @@ impl eframe::App for HeimdallApp {
 fn render_utilities_tab(
     ui: &mut egui::Ui,
     busy: bool,
-    pit_destination: &mut String,
-    pit_file: &mut String,
+    pit_destination: &str,
+    pit_file: &str,
+    print_pit_from_device: &mut bool,
+    device_detected: bool,
     output: &mut String,
-) -> Option<Vec<String>> {
-    let mut command = None;
+) -> Option<UtilitiesAction> {
+    let mut action = None;
     egui::ScrollArea::vertical().show(ui, |ui| {
-        ui.columns(3, |columns| {
+        ui.columns(2, |columns| {
             columns[0].group(|ui| {
                 ui.heading("Detect Device");
-                if ui.add_enabled(!busy, egui::Button::new("Detect")).clicked() {
-                    command = Some(vec!["detect".to_owned()]);
-                }
+                ui.horizontal(|ui| {
+                    ui.add_enabled(
+                        false,
+                        egui::RadioButton::new(device_detected, "Device Detected"),
+                    );
+                    if ui.add_enabled(!busy, egui::Button::new("Detect")).clicked() {
+                        action = Some(UtilitiesAction::DetectDevice);
+                    }
+                    ui.button("?").on_hover_text(
+                        "Detect whether or not a device is connected in download mode.",
+                    );
+                });
             });
-            columns[1].group(|ui| {
-                ui.heading("Close PC Screen");
-                if ui.add_enabled(!busy, egui::Button::new("Close")).clicked() {
-                    command = Some(vec!["close-pc-screen".to_owned()]);
-                }
-            });
-            columns[2].group(|ui| {
+            columns[0].add_space(8.0);
+            columns[0].group(|ui| {
                 ui.heading("Download PIT");
                 ui.label("Destination File");
-                ui.text_edit_singleline(pit_destination);
-                if ui
-                    .add_enabled(
-                        !busy && !pit_destination.trim().is_empty(),
-                        egui::Button::new("Download"),
-                    )
-                    .clicked()
-                {
-                    command = Some(vec![
-                        "download-pit".to_owned(),
-                        "--output".to_owned(),
-                        pit_destination.trim().to_owned(),
-                    ]);
-                }
+                ui.horizontal(|ui| {
+                    let mut destination = pit_destination.to_owned();
+                    ui.add(
+                        egui::TextEdit::singleline(&mut destination)
+                            .desired_width((ui.available_width() - 92.0).max(0.0))
+                            .interactive(false),
+                    );
+                    if ui
+                        .add_enabled(!busy, egui::Button::new("Save As..."))
+                        .clicked()
+                    {
+                        action = Some(UtilitiesAction::ChoosePitDestination);
+                    }
+                });
+                ui.horizontal(|ui| {
+                    if ui
+                        .add_enabled(
+                            !busy && !pit_destination.trim().is_empty(),
+                            egui::Button::new("Download"),
+                        )
+                        .clicked()
+                    {
+                        action = Some(UtilitiesAction::DownloadPit);
+                    }
+                    ui.button("?")
+                        .on_hover_text("Download and save a device's PIT file.");
+                });
+            });
+
+            columns[1].group(|ui| {
+                ui.heading("Close PC Screen");
+                ui.horizontal(|ui| {
+                    if ui.add_enabled(!busy, egui::Button::new("Close")).clicked() {
+                        action = Some(UtilitiesAction::ClosePcScreen);
+                    }
+                    ui.button("?").on_hover_text(
+                        "Close the \"device <--> PC\" screen displayed on a device.",
+                    );
+                });
+            });
+            columns[1].add_space(8.0);
+            columns[1].group(|ui| {
+                ui.heading("Print PIT");
+                ui.horizontal(|ui| {
+                    ui.radio_value(print_pit_from_device, true, "Device");
+                    ui.radio_value(print_pit_from_device, false, "Local File");
+                });
+                ui.add_enabled_ui(!*print_pit_from_device && !busy, |ui| {
+                    ui.label("PIT File");
+                    ui.horizontal(|ui| {
+                        let mut local_pit = pit_file.to_owned();
+                        ui.add(
+                            egui::TextEdit::singleline(&mut local_pit)
+                                .desired_width((ui.available_width() - 70.0).max(0.0))
+                                .interactive(false),
+                        );
+                        if ui.button("Browse").clicked() {
+                            action = Some(UtilitiesAction::BrowsePrintPit);
+                        }
+                    });
+                });
+                ui.horizontal(|ui| {
+                    if ui
+                        .add_enabled(
+                            !busy && (*print_pit_from_device || !pit_file.trim().is_empty()),
+                            egui::Button::new("Print"),
+                        )
+                        .clicked()
+                    {
+                        action = Some(UtilitiesAction::PrintPit);
+                    }
+                    ui.button("?").on_hover_text(
+                        "Print the contents of a PIT file in a human readable fashion.",
+                    );
+                });
             });
         });
 
         ui.add_space(8.0);
-        ui.horizontal(|ui| {
-            ui.group(|ui| {
-                ui.heading("Print PIT");
-                ui.label("PIT File");
-                ui.text_edit_singleline(pit_file);
-                if ui
-                    .add_enabled(
-                        !busy && !pit_file.trim().is_empty(),
-                        egui::Button::new("Print"),
-                    )
-                    .clicked()
-                {
-                    command = Some(vec![
-                        "print-pit".to_owned(),
-                        "--file".to_owned(),
-                        pit_file.trim().to_owned(),
-                    ]);
-                }
-            });
-            ui.group(|ui| {
+        ui.group(|ui| {
+            ui.horizontal(|ui| {
                 ui.heading("Output");
                 if ui.add_enabled(!busy, egui::Button::new("Clear")).clicked() {
                     output.clear();
                 }
             });
+            egui::ScrollArea::vertical()
+                .auto_shrink([false, false])
+                .stick_to_bottom(true)
+                .max_height(280.0)
+                .show(ui, |ui| {
+                    ui.add(
+                        egui::TextEdit::multiline(output)
+                            .desired_width(f32::INFINITY)
+                            .interactive(false)
+                            .font(egui::TextStyle::Monospace),
+                    );
+                });
         });
-
-        egui::ScrollArea::vertical()
-            .auto_shrink([false, false])
-            .stick_to_bottom(true)
-            .show(ui, |ui| {
-                ui.add(
-                    egui::TextEdit::multiline(output)
-                        .desired_width(f32::INFINITY)
-                        .interactive(false)
-                        .font(egui::TextStyle::Monospace),
-                );
-            });
     });
-    command
+    action
 }
 
 fn render_load_package_tab(ui: &mut egui::Ui, app: &mut HeimdallApp) -> Option<LoadPackageAction> {
@@ -2743,17 +2953,18 @@ fn render_package_form(ui: &mut egui::Ui, package: &mut PackageForm) -> bool {
 #[cfg(test)]
 mod tests {
     use super::{
-        apply_flash_preferences, build_firmware_package, build_flash_arguments, compose_arguments,
-        flash_settings_valid, parse_arguments, parse_command_help, parse_firmware_manifest,
-        parse_flash_progress, parse_pit_bytes, read_firmware_package, requires_flash_confirmation,
-        validate_package_input, AppTab, HeimdallApp, PackageForm, PackageInput, PartitionFileInput,
-        SupportedDevice,
+        add_pit_extension, apply_flash_preferences, build_firmware_package, build_flash_arguments,
+        build_utility_arguments, compose_arguments, flash_settings_valid, parse_arguments,
+        parse_command_help, parse_firmware_manifest, parse_flash_progress, parse_pit_bytes,
+        read_firmware_package, requires_flash_confirmation, validate_package_input, AppTab,
+        HeimdallApp, PackageForm, PackageInput, PartitionFileInput, SupportedDevice,
+        UtilityCommand,
     };
     use flate2::read::GzDecoder;
     use std::{
         fs,
         io::Read,
-        path::PathBuf,
+        path::{Path, PathBuf},
         time::{SystemTime, UNIX_EPOCH},
     };
 
@@ -2911,6 +3122,69 @@ mod tests {
         assert_eq!(parse_flash_progress("complete 100%"), Some(100));
         assert_eq!(parse_flash_progress("Uploading SYSTEM"), None);
         assert_eq!(parse_flash_progress("Loading 101%"), None);
+    }
+
+    #[test]
+    fn builds_utility_commands_with_upstream_options() {
+        assert_eq!(
+            build_utility_arguments(UtilityCommand::DetectDevice, true, true),
+            vec!["detect", "--verbose", "--stdout-errors"]
+        );
+        assert_eq!(
+            build_utility_arguments(UtilityCommand::ClosePcScreen, true, true),
+            vec![
+                "close-pc-screen",
+                "--resume",
+                "--verbose",
+                "--stdout-errors"
+            ]
+        );
+        assert_eq!(
+            build_utility_arguments(
+                UtilityCommand::DownloadPit(PathBuf::from("/tmp/device.pit")),
+                true,
+                true
+            ),
+            vec![
+                "download-pit",
+                "--output",
+                "/tmp/device.pit",
+                "--no-reboot",
+                "--resume",
+                "--verbose",
+                "--stdout-errors"
+            ]
+        );
+        assert_eq!(
+            build_utility_arguments(UtilityCommand::PrintPitDevice, false, false),
+            vec!["print-pit", "--stdout-errors", "--no-reboot"]
+        );
+        assert_eq!(
+            build_utility_arguments(
+                UtilityCommand::PrintPitFile(PathBuf::from("/tmp/local pit.pit")),
+                false,
+                false
+            ),
+            vec![
+                "print-pit",
+                "--file",
+                "/tmp/local pit.pit",
+                "--stdout-errors",
+                "--no-reboot"
+            ]
+        );
+    }
+
+    #[test]
+    fn adds_pit_extension_to_download_destination() {
+        assert_eq!(
+            add_pit_extension(PathBuf::from("/tmp/device")).as_path(),
+            Path::new("/tmp/device.pit")
+        );
+        assert_eq!(
+            add_pit_extension(PathBuf::from("/tmp/device.PIT")).as_path(),
+            Path::new("/tmp/device.PIT")
+        );
     }
 
     #[test]
