@@ -74,11 +74,13 @@ curl --fail --location --retry 3 "$QUICK_SHARUN_URL" \
 chmod 755 "$WORK_DIR/quick-sharun"
 
 # Sharun places AppDir/bin on PATH so the frontend can find the bundled CLI.
-APPDIR="$APPDIR" MAIN_BIN=heimdall-frontend DEPLOY_QT=1 DEPLOY_OPENGL=1 \
-  QT_DIR=qt5 "$WORK_DIR/quick-sharun" \
+ICON="$ROOT_DIR/assets/heimdall-frontend.png" APPDIR="$APPDIR" \
+  MAIN_BIN=heimdall-frontend DEPLOY_QT=1 DEPLOY_OPENGL=1 QT_DIR=qt5 \
+  "$WORK_DIR/quick-sharun" \
   "$APPDIR/bin/heimdall-frontend" "$APPDIR/bin/heimdall"
 
-APPDIR="$APPDIR" OUTPATH="$WORK_DIR/output" "$WORK_DIR/quick-sharun" --make-appimage
+ICON="$ROOT_DIR/assets/heimdall-frontend.png" APPDIR="$APPDIR" \
+  OUTPATH="$WORK_DIR/output" "$WORK_DIR/quick-sharun" --make-appimage
 
 appimage="$(find "$WORK_DIR/output" -maxdepth 1 -type f -name '*.AppImage' -print -quit)"
 if [[ -z "$appimage" ]]; then

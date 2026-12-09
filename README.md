@@ -1,6 +1,6 @@
 # Heimdall GUI AppImage
 
-An x86_64 Sharun-based AppImage containing both the Heimdall CLI and the Qt 5 Heimdall Frontend. The frontend is Heimdall's upstream GUI; when it starts the CLI, Sharun's bundled `bin` directory is on `PATH`, so it uses the copy included in the same AppImage.
+An x86_64 Sharun-based AppImage containing both the Heimdall CLI and the Qt 5 Heimdall Frontend. The frontend is Heimdall's upstream GUI; when it starts the CLI, Sharun's bundled `bin` directory is on `PATH`, so it uses the copy included in the same AppImage. The AppImage uses the Heimdall icon in `assets/heimdall-frontend.png`.
 
 > **Warning:** Heimdall writes firmware to a connected device. Flashing can permanently damage or “brick” a device if done incorrectly. Read the upstream instructions, verify firmware and device details, and proceed only if you understand the risk.
 
