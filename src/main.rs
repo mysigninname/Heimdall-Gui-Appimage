@@ -1660,28 +1660,26 @@ fn render_load_package_tab(ui: &mut egui::Ui, app: &mut HeimdallApp) -> Option<L
                             .unwrap_or(""),
                     );
                 });
-                ui.horizontal(|ui| {
-                    ui.group(|ui| {
-                        ui.heading("Version");
-                        readonly_package_field(
-                            ui,
-                            package
-                                .map(|loaded| loaded.manifest.version.as_str())
-                                .unwrap_or(""),
-                        );
-                    });
-                    ui.group(|ui| {
-                        ui.heading("Platform");
-                        let platform = package
-                            .map(|loaded| {
-                                format!(
-                                    "{} ({})",
-                                    loaded.manifest.platform_name, loaded.manifest.platform_version
-                                )
-                            })
-                            .unwrap_or_default();
-                        readonly_package_field(ui, &platform);
-                    });
+                ui.group(|ui| {
+                    ui.heading("Version");
+                    readonly_package_field(
+                        ui,
+                        package
+                            .map(|loaded| loaded.manifest.version.as_str())
+                            .unwrap_or(""),
+                    );
+                });
+                ui.group(|ui| {
+                    ui.heading("Platform");
+                    let platform = package
+                        .map(|loaded| {
+                            format!(
+                                "{} ({})",
+                                loaded.manifest.platform_name, loaded.manifest.platform_version
+                            )
+                        })
+                        .unwrap_or_default();
+                    readonly_package_field(ui, &platform);
                 });
                 ui.group(|ui| {
                     ui.heading("Developer(s)");
@@ -1712,7 +1710,7 @@ fn render_load_package_tab(ui: &mut egui::Ui, app: &mut HeimdallApp) -> Option<L
                 ui.group(|ui| {
                     ui.heading("Package Files");
                     egui::ScrollArea::vertical()
-                        .max_height(260.0)
+                        .max_height(360.0)
                         .show(ui, |ui| {
                             if let Some(package) = package {
                                 ui.label(format!("PIT: {}", package.manifest.pit_filename));
@@ -1720,6 +1718,8 @@ fn render_load_package_tab(ui: &mut egui::Ui, app: &mut HeimdallApp) -> Option<L
                                 for file in &package.manifest.files {
                                     ui.label(format!("{} — {}", file.id, file.filename));
                                 }
+                            } else {
+                                ui.label("Package contents will appear here after loading.");
                             }
                         });
                 });
