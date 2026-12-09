@@ -88,6 +88,7 @@ struct FirmwarePackageManifest {
     platform_name: String,
     platform_version: String,
     developers: Vec<String>,
+    homepage: String,
     devices: Vec<SupportedDevice>,
     pit_filename: String,
     repartition: bool,
@@ -113,6 +114,7 @@ enum AppTab {
 enum LoadPackageAction {
     Browse,
     Customise,
+    OpenDeveloperHomepage,
 }
 
 struct PackageForm {
@@ -1000,6 +1002,11 @@ fn parse_firmware_manifest(xml: &str) -> Result<FirmwarePackageManifest, String>
     if developers.is_empty() {
         return Err("Firmware package is missing developer information.".to_owned());
     }
+    let homepage = values
+        .get("firmware/url")
+        .and_then(|values| values.first())
+        .map(|value| value.trim().to_owned())
+        .unwrap_or_default();
 
     let mut devices = Vec::new();
     if let Some(device_names) = values.get("firmware/devices/device/name") {
@@ -1062,6 +1069,7 @@ fn parse_firmware_manifest(xml: &str) -> Result<FirmwarePackageManifest, String>
         platform_name,
         platform_version,
         developers,
+        homepage,
         devices,
         pit_filename,
         repartition: bool_value("firmware/repartition", "repartition")?,
@@ -1083,6 +1091,21 @@ fn validate_archive_filename(filename: &str, label: &str) -> Result<(), String> 
         ));
     }
     Ok(())
+}
+
+fn validated_developer_homepage(value: &str) -> Result<url::Url, String> {
+    let url = url::Url::parse(value.trim())
+        .map_err(|error| format!("Cannot open invalid developer homepage URL: {error}"))?;
+    if !matches!(url.scheme(), "http" | "https") || url.host_str().is_none() {
+        return Err("Developer homepage must be a valid HTTP or HTTPS URL.".to_owned());
+    }
+    Ok(url)
+}
+
+fn open_developer_homepage(value: &str) -> Result<(), String> {
+    let url = validated_developer_homepage(value)?;
+    webbrowser::open(url.as_str())
+        .map_err(|error| format!("Could not open developer homepage: {error}"))
 }
 
 fn read_firmware_package(path: &Path) -> Result<LoadedFirmwarePackage, String> {
@@ -1503,6 +1526,17 @@ impl eframe::App for HeimdallApp {
                     self.package_load_status = error;
                 }
             }
+            Some(LoadPackageAction::OpenDeveloperHomepage) => {
+                let result = self
+                    .loaded_package
+                    .as_ref()
+                    .ok_or_else(|| "No firmware package is loaded.".to_owned())
+                    .and_then(|package| open_developer_homepage(&package.manifest.homepage));
+                self.package_load_status = match result {
+                    Ok(()) => "Opened the developer homepage in your browser.".to_owned(),
+                    Err(error) => error,
+                };
+            }
             None => {}
         }
 
@@ -1687,10 +1721,29 @@ fn render_load_package_tab(ui: &mut egui::Ui, app: &mut HeimdallApp) -> Option<L
             });
             ui.group(|ui| {
                 ui.heading("Developer(s)");
-                let developers = package
+                let mut developers = package
                     .map(|loaded| loaded.manifest.developers.join(", "))
                     .unwrap_or_default();
-                readonly_package_field(ui, &developers);
+                ui.horizontal(|ui| {
+                    let homepage = package.map(|loaded| loaded.manifest.homepage.as_str());
+                    let homepage_is_valid = homepage
+                        .and_then(|value| validated_developer_homepage(value).ok())
+                        .is_some();
+                    ui.add(
+                        egui::TextEdit::singleline(&mut developers)
+                            .desired_width((ui.available_width() - 150.0).max(100.0))
+                            .interactive(false),
+                    );
+                    if ui
+                        .add_enabled(homepage_is_valid, egui::Button::new("Developer Homepage"))
+                        .on_disabled_hover_text(
+                            "This package does not contain a valid HTTP(S) homepage URL.",
+                        )
+                        .clicked()
+                    {
+                        action = Some(LoadPackageAction::OpenDeveloperHomepage);
+                    }
+                });
             });
             let devices_height = (ui.available_height() - 42.0).max(80.0);
             ui.group(|ui| {
@@ -2017,7 +2070,7 @@ mod tests {
             platform_name: "Android".to_owned(),
             platform_version: "14".to_owned(),
             developers: "Example Developer".to_owned(),
-            homepage: String::new(),
+            homepage: "https://example.com/developer".to_owned(),
             donation_url: String::new(),
             devices: vec![SupportedDevice {
                 manufacturer: "Example".to_owned(),
@@ -2107,6 +2160,24 @@ mod tests {
     }
 
     #[test]
+    fn developer_homepage_only_accepts_http_and_https_urls() {
+        assert_eq!(
+            super::validated_developer_homepage(" https://example.com/path ")
+                .expect("HTTPS homepage should be valid")
+                .as_str(),
+            "https://example.com/path"
+        );
+        assert_eq!(
+            super::validated_developer_homepage("http://example.com")
+                .expect("HTTP homepage should be valid")
+                .scheme(),
+            "http"
+        );
+        assert!(super::validated_developer_homepage("file:///etc/passwd").is_err());
+        assert!(super::validated_developer_homepage("not a URL").is_err());
+    }
+
+    #[test]
     fn creates_flat_gzip_tar_with_escaped_manifest_and_sources() {
         let directory = package_test_dir();
         let plan = validate_package_input(&valid_package_input(&directory))
@@ -2186,6 +2257,7 @@ mod tests {
         assert_eq!(loaded.manifest.platform_name, "Android");
         assert_eq!(loaded.manifest.platform_version, "14");
         assert_eq!(loaded.manifest.developers, vec!["Example Developer"]);
+        assert_eq!(loaded.manifest.homepage, "https://example.com/developer");
         assert_eq!(loaded.manifest.devices.len(), 1);
         assert_eq!(loaded.manifest.devices[0].product_code, "EX-1");
         assert_eq!(loaded.manifest.pit_filename, "layout.pit");
