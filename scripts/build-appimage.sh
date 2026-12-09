@@ -66,11 +66,18 @@ if [[ ! -x "$WORK_DIR/cargo-target/release/heimdall-gui" ]]; then
   exit 1
 fi
 
-mkdir -p -- "$APPDIR/bin" "$APPDIR/share/licenses/heimdall"
+mkdir -p -- \
+  "$APPDIR/bin" \
+  "$APPDIR/share/applications" \
+  "$APPDIR/share/icons/hicolor/256x256/apps" \
+  "$APPDIR/share/licenses/heimdall"
 install -m 755 "$WORK_DIR/build/bin/heimdall" "$APPDIR/bin/heimdall"
 install -m 755 "$WORK_DIR/cargo-target/release/heimdall-gui" "$APPDIR/bin/heimdall-gui"
 install -m 644 "$source_dir/LICENSE" "$APPDIR/share/licenses/heimdall/LICENSE"
 install -m 644 "$ROOT_DIR/assets/heimdall-frontend.png" "$APPDIR/heimdall-frontend.png"
+install -m 644 "$ROOT_DIR/assets/heimdall-frontend.png" "$APPDIR/.DirIcon"
+install -m 644 "$ROOT_DIR/assets/heimdall-frontend.png" \
+  "$APPDIR/share/icons/hicolor/256x256/apps/heimdall-gui.png"
 
 cat > "$APPDIR/heimdall-gui.desktop" <<EOF
 [Desktop Entry]
@@ -79,12 +86,13 @@ Name=Heimdall
 Comment=Flash Samsung Galaxy devices with Heimdall
 Exec=heimdall-gui
 TryExec=heimdall-gui
-Icon=heimdall-frontend
+Icon=heimdall-gui
 Version=$APP_VERSION
 X-AppVersion=$APP_VERSION
 Categories=Utility;
 Terminal=false
 EOF
+install -m 644 "$APPDIR/heimdall-gui.desktop" "$APPDIR/share/applications/heimdall-gui.desktop"
 
 curl --fail --location --retry 3 "$QUICK_SHARUN_URL" \
   --output "$WORK_DIR/quick-sharun"

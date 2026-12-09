@@ -179,6 +179,9 @@ struct HeimdallApp {
     arguments: String,
     output: String,
     status: String,
+    resume_connection: bool,
+    verbose_output: bool,
+    about_open: bool,
     busy: bool,
     receiver: Option<Receiver<ProcessEvent>>,
     metadata_receiver: Option<Receiver<MetadataEvent>>,
@@ -210,6 +213,9 @@ impl Default for HeimdallApp {
             output: "Choose an action or run a Heimdall command. Output will appear here."
                 .to_owned(),
             status: "Ready".to_owned(),
+            resume_connection: false,
+            verbose_output: false,
+            about_open: false,
             busy: false,
             receiver: None,
             metadata_receiver: None,
@@ -234,10 +240,12 @@ impl Default for HeimdallApp {
 }
 
 impl HeimdallApp {
-    fn run(&mut self, arguments: Vec<String>) {
+    fn run(&mut self, mut arguments: Vec<String>) {
         if self.busy || arguments.is_empty() {
             return;
         }
+
+        apply_flash_preferences(&mut arguments, self.resume_connection, self.verbose_output);
 
         if requires_flash_confirmation(&arguments) {
             self.pending_flash = Some(arguments);
@@ -1247,6 +1255,18 @@ fn compose_arguments(action: &str, input: &str) -> Vec<String> {
     arguments
 }
 
+fn apply_flash_preferences(arguments: &mut Vec<String>, resume: bool, verbose: bool) {
+    if arguments.first().map(String::as_str) != Some("flash") {
+        return;
+    }
+
+    for (enabled, option) in [(resume, "--resume"), (verbose, "--verbose")] {
+        if enabled && !arguments.iter().any(|argument| argument == option) {
+            arguments.push(option.to_owned());
+        }
+    }
+}
+
 fn requires_flash_confirmation(arguments: &[String]) -> bool {
     arguments.first().is_some_and(|command| command == "flash")
 }
@@ -1273,10 +1293,21 @@ fn forward_output<R: BufRead>(reader: R, sender: Sender<ProcessEvent>) {
 }
 
 fn main() -> eframe::Result<()> {
+    let icon_image = image::load_from_memory(include_bytes!("../assets/heimdall-frontend.png"))
+        .expect("bundled Heimdall icon must be a valid PNG")
+        .into_rgba8();
+    let (icon_width, icon_height) = icon_image.dimensions();
+    let icon = egui::IconData {
+        rgba: icon_image.into_raw(),
+        width: icon_width,
+        height: icon_height,
+    };
     let options = eframe::NativeOptions {
         viewport: egui::ViewportBuilder::default()
             .with_inner_size([1180.0, 820.0])
-            .with_min_inner_size([960.0, 680.0]),
+            .with_min_inner_size([960.0, 680.0])
+            .with_app_id("heimdall-gui")
+            .with_icon(icon),
         ..Default::default()
     };
     eframe::run_native(
@@ -1321,6 +1352,36 @@ impl eframe::App for HeimdallApp {
                 });
             });
         });
+
+        let mut open_donation_page = false;
+        egui::TopBottomPanel::top("main-menu").show(context, |ui| {
+            ui.horizontal(|ui| {
+                ui.menu_button("Donate", |ui| {
+                    if ui.button("Donate To Glass Echidna").clicked() {
+                        open_donation_page = true;
+                        ui.close_menu();
+                    }
+                });
+                ui.menu_button("Advanced", |ui| {
+                    ui.checkbox(&mut self.resume_connection, "Resume Connection")
+                        .on_hover_text("Pass --resume to Heimdall flash commands.");
+                    ui.checkbox(&mut self.verbose_output, "Verbose Output")
+                        .on_hover_text("Pass --verbose to Heimdall flash commands.");
+                });
+                ui.menu_button("Help", |ui| {
+                    if ui.button("About Heimdall").clicked() {
+                        self.about_open = true;
+                        ui.close_menu();
+                    }
+                });
+            });
+        });
+        if open_donation_page {
+            self.status = match webbrowser::open("http://www.glassechidna.com.au/donate/") {
+                Ok(()) => "Opened Glass Echidna's donation page.".to_owned(),
+                Err(error) => format!("Could not open donation page: {error}"),
+            };
+        }
 
         if self.active_tab == AppTab::Cli {
             egui::SidePanel::left("commands")
@@ -1443,7 +1504,11 @@ impl eframe::App for HeimdallApp {
                 );
 
                 ui.add_space(8.0);
-                render_flash_configuration(ui, &mut self.package);
+                render_flash_configuration(
+                    ui,
+                    &mut self.package,
+                    &mut self.resume_connection,
+                );
 
                 ui.add_space(8.0);
                 ui.colored_label(
@@ -1506,6 +1571,28 @@ impl eframe::App for HeimdallApp {
                 }
             }
         });
+        if self.about_open {
+            egui::Window::new("About Heimdall")
+                .open(&mut self.about_open)
+                .resizable(false)
+                .show(context, |ui| {
+                    ui.heading(format!("Heimdall GUI v{}", app_version()));
+                    ui.label(format!(
+                        "Bundled Heimdall CLI: {}",
+                        self.cli_version.as_deref().unwrap_or("version unavailable")
+                    ));
+                    ui.separator();
+                    ui.label("Load Package: review firmware metadata, then use Load / Customise to prepare the Flash tab. This never flashes automatically.");
+                    ui.label("Flash: review every option and file. A flash command requires typing FLASH before it runs.");
+                    ui.label("Create Package: build a Heimdall firmware archive from a PIT and partition files.");
+                    ui.label("Utilities: detect a device or print/download a PIT file.");
+                    ui.separator();
+                    ui.hyperlink_to(
+                        "Heimdall upstream project",
+                        "https://github.com/Benjamin-Dobell/Heimdall",
+                    );
+                });
+        }
         if start_package_build {
             self.start_package_build();
         }
@@ -1678,9 +1765,22 @@ fn render_load_package_tab(ui: &mut egui::Ui, app: &mut HeimdallApp) -> Option<L
             ui.group(|ui| {
                 ui.heading("Heimdall Firmware Package");
                 ui.horizontal(|ui| {
+                    let browse_width = ui.fonts(|fonts| {
+                        fonts
+                            .layout_no_wrap(
+                                "Browse".to_owned(),
+                                egui::TextStyle::Button.resolve(ui.style()),
+                                ui.visuals().text_color(),
+                            )
+                            .size()
+                            .x
+                    }) + ui.spacing().button_padding.x * 2.0;
+                    let path_width =
+                        (ui.available_width() - browse_width - ui.spacing().item_spacing.x)
+                            .max(0.0);
                     ui.add(
                         egui::TextEdit::singleline(&mut app.package_path)
-                            .desired_width(f32::INFINITY)
+                            .desired_width(path_width)
                             .hint_text("Select a Heimdall firmware package (*.gz)"),
                     );
                     if ui
@@ -1820,16 +1920,21 @@ fn render_load_package_tab(ui: &mut egui::Ui, app: &mut HeimdallApp) -> Option<L
                                 .interactive(false),
                         );
                     });
-                    ui.group(|ui| {
-                        ui.checkbox(
-                            &mut app.package_repartition_recommended,
-                            "Repartition Recommended",
-                        );
-                        ui.checkbox(
-                            &mut app.package_no_reboot_recommended,
-                            "No Reboot Recommended",
-                        );
-                    });
+                    ui.add_enabled_ui(
+                        !app.package_load_busy && !app.busy && app.loaded_package.is_some(),
+                        |ui| {
+                            ui.group(|ui| {
+                                ui.checkbox(
+                                    &mut app.package_repartition_recommended,
+                                    "Repartition Recommended",
+                                );
+                                ui.checkbox(
+                                    &mut app.package_no_reboot_recommended,
+                                    "No Reboot Recommended",
+                                );
+                            });
+                        },
+                    );
                 });
             });
         },
@@ -1867,7 +1972,11 @@ fn readonly_package_field(ui: &mut egui::Ui, value: &str) {
     );
 }
 
-fn render_flash_configuration(ui: &mut egui::Ui, package: &mut PackageForm) {
+fn render_flash_configuration(
+    ui: &mut egui::Ui,
+    package: &mut PackageForm,
+    resume_connection: &mut bool,
+) {
     ui.group(|ui| {
         ui.heading("Options");
         ui.columns(2, |columns| {
@@ -1916,6 +2025,7 @@ fn render_flash_configuration(ui: &mut egui::Ui, package: &mut PackageForm) {
         ui.group(|ui| {
             ui.heading("Session");
             ui.checkbox(&mut package.no_reboot, "No Reboot");
+            ui.checkbox(resume_connection, "Resume Connection");
             ui.label("No Reboot is included in firmware package metadata.");
         });
     });
@@ -2057,10 +2167,10 @@ fn render_package_form(ui: &mut egui::Ui, package: &mut PackageForm) -> bool {
 #[cfg(test)]
 mod tests {
     use super::{
-        build_firmware_package, compose_arguments, parse_arguments, parse_command_help,
-        parse_firmware_manifest, read_firmware_package, requires_flash_confirmation,
-        validate_package_input, AppTab, HeimdallApp, PackageInput, PartitionFileInput,
-        SupportedDevice,
+        apply_flash_preferences, build_firmware_package, compose_arguments, parse_arguments,
+        parse_command_help, parse_firmware_manifest, read_firmware_package,
+        requires_flash_confirmation, validate_package_input, AppTab, HeimdallApp, PackageInput,
+        PartitionFileInput, SupportedDevice,
     };
     use flate2::read::GzDecoder;
     use std::{
@@ -2142,6 +2252,40 @@ mod tests {
     }
 
     #[test]
+    fn advanced_preferences_apply_only_to_flash_and_avoid_duplicate_flags() {
+        let mut flash = vec![
+            "flash".to_owned(),
+            "--pit".to_owned(),
+            "layout.pit".to_owned(),
+        ];
+        apply_flash_preferences(&mut flash, true, true);
+        assert_eq!(
+            flash,
+            vec!["flash", "--pit", "layout.pit", "--resume", "--verbose"]
+        );
+
+        apply_flash_preferences(&mut flash, true, true);
+        assert_eq!(
+            flash
+                .iter()
+                .filter(|argument| argument.as_str() == "--resume")
+                .count(),
+            1
+        );
+        assert_eq!(
+            flash
+                .iter()
+                .filter(|argument| argument.as_str() == "--verbose")
+                .count(),
+            1
+        );
+
+        let mut detect = vec!["detect".to_owned()];
+        apply_flash_preferences(&mut detect, true, true);
+        assert_eq!(detect, vec!["detect"]);
+    }
+
+    #[test]
     fn parses_all_action_blocks_from_upstream_help() {
         let help = "Usage: heimdall <action>\n\n\
             Action: close-pc-screen\nArguments: [--no-reboot]\nDescription: Close screen.\n\n\
@@ -2199,6 +2343,14 @@ mod tests {
         );
         assert!(super::validated_developer_homepage("file:///etc/passwd").is_err());
         assert!(super::validated_developer_homepage("not a URL").is_err());
+    }
+
+    #[test]
+    fn bundled_window_icon_is_a_decodable_png() {
+        let icon = image::load_from_memory(include_bytes!("../assets/heimdall-frontend.png"))
+            .expect("bundled Heimdall icon should decode");
+        assert!(icon.width() > 0);
+        assert!(icon.height() > 0);
     }
 
     #[test]

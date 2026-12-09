@@ -1229,6 +1229,7 @@ version = "0.1.0"
 dependencies = [
  "eframe",
  "flate2",
+ "image",
  "libc",
  "quick-xml",
  "rfd",
