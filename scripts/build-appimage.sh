@@ -54,8 +54,8 @@ cmake -S "$source_dir" -B "$WORK_DIR/build" \
 cmake --build "$WORK_DIR/build" --parallel "$(nproc)"
 
 export CARGO_TARGET_DIR="$WORK_DIR/cargo-target"
-HEIMDALL_GUI_VERSION="$APP_VERSION" cargo test --manifest-path "$ROOT_DIR/Cargo.toml"
-HEIMDALL_GUI_VERSION="$APP_VERSION" cargo build --manifest-path "$ROOT_DIR/Cargo.toml" --release
+HEIMDALL_GUI_VERSION="$APP_VERSION" cargo test --locked --manifest-path "$ROOT_DIR/Cargo.toml"
+HEIMDALL_GUI_VERSION="$APP_VERSION" cargo build --locked --manifest-path "$ROOT_DIR/Cargo.toml" --release
 
 if [[ ! -x "$WORK_DIR/build/bin/heimdall" ]]; then
   printf 'Expected CLI build output is missing: %s\n' "$WORK_DIR/build/bin/heimdall" >&2

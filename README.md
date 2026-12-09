@@ -41,6 +41,12 @@ The header shows both versions separately: the GUI/AppImage release version and 
 ./dist/*.AppImage heimdall version
 ```
 
+## Create Package
+
+The **Create Package** tab builds the firmware package format used by the original Heimdall frontend. Enter firmware and platform metadata, one developer name per line, and at least one supported device (manufacturer, device name, and product code). Enter a PIT file path, set repartition/no-reboot as needed, and map each numeric partition ID to its firmware file path. Choose an output path for the `.tar.gz`.
+
+The package contains a generated `firmware.xml`, the PIT, and the selected files at the archive root. Required values are validated; XML text is escaped; source files must be regular files and not symlinks; archive basenames must be unique; and an existing output file is never overwritten. The package builder does not flash a device.
+
 ## USB access
 
 The AppImage does not grant elevated privileges or change USB device permissions. Your user account must already have permission to access the device; depending on your distribution, this may require its documented Heimdall/Samsung USB udev rule or an appropriate group membership. Follow your distribution's guidance, reconnect the device after changing permissions, and do not run the AppImage as root as a substitute for understanding the access requirements.
