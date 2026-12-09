@@ -47,6 +47,13 @@ struct PartitionFileInput {
     path: String,
 }
 
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct PitPartition {
+    id: u32,
+    name: String,
+    flash_filename: String,
+}
+
 struct PackageInput {
     firmware_name: String,
     firmware_version: String,
@@ -117,6 +124,15 @@ enum LoadPackageAction {
     OpenDeveloperHomepage,
 }
 
+#[derive(Clone, Copy)]
+enum FlashFormAction {
+    BrowsePit,
+    BrowsePartitionFile,
+    AddPartition,
+    RemovePartition,
+    StartFlash,
+}
+
 struct PackageForm {
     firmware_name: String,
     firmware_version: String,
@@ -134,8 +150,8 @@ struct PackageForm {
     repartition: bool,
     no_reboot: bool,
     files: Vec<PartitionFileInput>,
-    new_partition_id: String,
-    new_file_path: String,
+    pit_partitions: Vec<PitPartition>,
+    selected_file_index: Option<usize>,
     output_path: String,
     status: String,
     busy: bool,
@@ -161,8 +177,8 @@ impl Default for PackageForm {
             repartition: false,
             no_reboot: false,
             files: Vec::new(),
-            new_partition_id: String::new(),
-            new_file_path: String::new(),
+            pit_partitions: Vec::new(),
+            selected_file_index: None,
             output_path: "heimdall-firmware.tar.gz".to_owned(),
             status: "Fill in the firmware information, PIT, and at least one partition file."
                 .to_owned(),
@@ -201,6 +217,9 @@ struct HeimdallApp {
     package_load_busy: bool,
     package_repartition_recommended: bool,
     package_no_reboot_recommended: bool,
+    running_flash: bool,
+    flash_progress: u8,
+    flash_output_tail: String,
 }
 
 impl Default for HeimdallApp {
@@ -235,6 +254,9 @@ impl Default for HeimdallApp {
             package_load_busy: false,
             package_repartition_recommended: false,
             package_no_reboot_recommended: false,
+            running_flash: false,
+            flash_progress: 0,
+            flash_output_tail: String::new(),
         }
     }
 }
@@ -257,6 +279,11 @@ impl HeimdallApp {
     }
 
     fn start_process(&mut self, arguments: Vec<String>) {
+        self.running_flash = arguments.first().map(String::as_str) == Some("flash");
+        if self.running_flash {
+            self.flash_progress = 0;
+            self.flash_output_tail.clear();
+        }
         let binary = env::var_os("HEIMDALL_BIN").unwrap_or_else(|| "heimdall".into());
         let (sender, receiver) = mpsc::channel();
         self.receiver = Some(receiver);
@@ -405,9 +432,38 @@ impl HeimdallApp {
                 break;
             };
             match event {
-                ProcessEvent::Output(line) => self.output.push_str(&line),
+                ProcessEvent::Output(line) => {
+                    if self.running_flash {
+                        self.flash_output_tail.push_str(&line);
+                        if self.flash_output_tail.len() > 1024 {
+                            let keep_from = self.flash_output_tail.len() - 512;
+                            let boundary = self
+                                .flash_output_tail
+                                .char_indices()
+                                .find(|(index, _)| *index >= keep_from)
+                                .map(|(index, _)| index)
+                                .unwrap_or(self.flash_output_tail.len());
+                            self.flash_output_tail.drain(..boundary);
+                        }
+                        if let Some(progress) = parse_flash_progress(&self.flash_output_tail) {
+                            self.flash_progress = progress;
+                        }
+                        if let Some(upload) = flash_upload_status(&self.flash_output_tail) {
+                            self.status = upload;
+                        }
+                    }
+                    self.output
+                        .push_str(&line.replace('\r', "\n").replace('\u{8}', ""));
+                }
                 ProcessEvent::Finished { success, code } => {
                     self.busy = false;
+                    if self.running_flash && success {
+                        self.flash_progress = 100;
+                        if self.package.no_reboot {
+                            self.resume_connection = true;
+                        }
+                    }
+                    self.running_flash = false;
                     self.status = match (success, code) {
                         (true, Some(code)) => format!("Completed successfully (exit {code})"),
                         (false, Some(code)) => format!("Failed (exit {code})"),
@@ -522,6 +578,18 @@ impl HeimdallApp {
             .map_err(|error| format!("Could not create working firmware directory: {error}"))?;
 
         let pit_source = package_directory.join(&manifest.pit_filename);
+        let pit_partitions = parse_pit_file(&pit_source)?;
+        for file in &manifest.files {
+            if !pit_partitions
+                .iter()
+                .any(|partition| partition.id == file.id)
+            {
+                return Err(format!(
+                    "Firmware package partition ID {} is not flashable in its PIT.",
+                    file.id
+                ));
+            }
+        }
         let pit_path = flash_directory.path().join(&manifest.pit_filename);
         fs::copy(&pit_source, &pit_path)
             .map_err(|error| format!("Could not stage PIT file for flashing: {error}"))?;
@@ -543,6 +611,8 @@ impl HeimdallApp {
 
         self.package.pit_path = pit_path.display().to_string();
         self.package.files = files;
+        self.package.pit_partitions = pit_partitions;
+        self.package.selected_file_index = (!self.package.files.is_empty()).then_some(0);
         self.package.repartition = self.package_repartition_recommended;
         self.package.no_reboot = self.package_no_reboot_recommended;
         self.active_flash_directory = Some(flash_directory);
@@ -563,6 +633,118 @@ impl HeimdallApp {
         self.status =
             "Package loaded for customisation; review options before flashing.".to_owned();
         Ok(())
+    }
+
+    fn select_flash_pit(&mut self, path: PathBuf) {
+        match parse_pit_file(&path) {
+            Ok(partitions) => {
+                let previous_partitions =
+                    std::mem::replace(&mut self.package.pit_partitions, partitions.clone());
+                let mut unmatched_mappings = 0;
+                for file in &mut self.package.files {
+                    let Ok(id) = file.partition_id.parse::<u32>() else {
+                        unmatched_mappings += 1;
+                        continue;
+                    };
+                    let old_name = previous_partitions
+                        .iter()
+                        .find(|partition| partition.id == id)
+                        .map(|partition| partition.name.as_str());
+                    let replacement = old_name
+                        .and_then(|name| partitions.iter().find(|partition| partition.name == name))
+                        .or_else(|| partitions.iter().find(|partition| partition.id == id));
+                    if let Some(partition) = replacement {
+                        file.partition_id = partition.id.to_string();
+                    } else {
+                        unmatched_mappings += 1;
+                    }
+                }
+                self.package.pit_path = path.display().to_string();
+                self.status = if unmatched_mappings == 0 {
+                    format!(
+                        "Loaded PIT with {} flashable partitions.",
+                        self.package.pit_partitions.len()
+                    )
+                } else {
+                    format!(
+                        "Loaded PIT with {} flashable partitions; {unmatched_mappings} existing mappings need review.",
+                        self.package.pit_partitions.len()
+                    )
+                };
+            }
+            Err(error) => {
+                self.status = error;
+            }
+        }
+    }
+
+    fn add_flash_partition(&mut self) {
+        let used_ids: std::collections::HashSet<u32> = self
+            .package
+            .files
+            .iter()
+            .filter_map(|file| file.partition_id.parse().ok())
+            .collect();
+        let Some(partition) = self
+            .package
+            .pit_partitions
+            .iter()
+            .find(|partition| !used_ids.contains(&partition.id))
+        else {
+            return;
+        };
+        self.package.files.push(PartitionFileInput {
+            partition_id: partition.id.to_string(),
+            path: String::new(),
+        });
+        self.package.selected_file_index = Some(self.package.files.len() - 1);
+    }
+
+    fn remove_selected_flash_partition(&mut self) {
+        if let Some(index) = self
+            .package
+            .selected_file_index
+            .filter(|index| *index < self.package.files.len())
+        {
+            self.package.files.remove(index);
+            self.package.selected_file_index = if self.package.files.is_empty() {
+                None
+            } else {
+                Some(index.min(self.package.files.len() - 1))
+            };
+        }
+    }
+
+    fn select_partition_file(&mut self, path: PathBuf) {
+        if let Some(index) = self
+            .package
+            .selected_file_index
+            .filter(|index| *index < self.package.files.len())
+        {
+            self.package.files[index].path = path.display().to_string();
+            let id = self.package.files[index].partition_id.parse::<u32>().ok();
+            let expected_partition = id.and_then(|id| {
+                self.package
+                    .pit_partitions
+                    .iter()
+                    .find(|partition| partition.id == id)
+            });
+            let expected_extension = expected_partition
+                .and_then(|partition| Path::new(&partition.flash_filename).extension())
+                .and_then(|extension| extension.to_str());
+            let selected_extension = path.extension().and_then(|extension| extension.to_str());
+            self.status = match (expected_extension, selected_extension) {
+                (Some(expected), Some(selected)) if !expected.eq_ignore_ascii_case(selected) => {
+                    format!(
+                        "Selected file for partition {}; PIT expects a .{expected} file.",
+                        expected_partition
+                            .map(|partition| partition.name.as_str())
+                            .unwrap_or("unknown")
+                    )
+                }
+                _ => format!("Selected file for partition {}.", id.unwrap_or_default()),
+            };
+        }
     }
 }
 
@@ -625,6 +807,83 @@ fn xml_escape(value: &str) -> String {
     escaped
 }
 
+fn flash_settings_valid(package: &PackageForm) -> bool {
+    if package.pit_path.trim().is_empty()
+        || !Path::new(package.pit_path.trim()).is_file()
+        || package.files.is_empty()
+    {
+        return false;
+    }
+    let mut ids = std::collections::HashSet::new();
+    package.files.iter().all(|file| {
+        let Ok(id) = file.partition_id.parse::<u32>() else {
+            return false;
+        };
+        ids.insert(id)
+            && package
+                .pit_partitions
+                .iter()
+                .any(|partition| partition.id == id)
+            && Path::new(file.path.trim()).is_file()
+    })
+}
+
+fn build_flash_arguments(package: &PackageForm) -> Result<Vec<String>, String> {
+    if !flash_settings_valid(package) {
+        return Err(
+            "Select a valid PIT and add at least one partition file before flashing.".into(),
+        );
+    }
+    if parse_pit_file(Path::new(package.pit_path.trim()))? != package.pit_partitions {
+        return Err("The PIT file changed after it was loaded; browse for it again.".to_owned());
+    }
+    let mut arguments = vec!["flash".to_owned()];
+    if package.repartition {
+        arguments.push("--repartition".to_owned());
+    }
+    arguments.push("--pit".to_owned());
+    arguments.push(package.pit_path.trim().to_owned());
+    for file in &package.files {
+        arguments.push(format!("--{}", file.partition_id));
+        arguments.push(file.path.trim().to_owned());
+    }
+    if package.no_reboot {
+        arguments.push("--no-reboot".to_owned());
+    }
+    Ok(arguments)
+}
+
+fn parse_flash_progress(output: &str) -> Option<u8> {
+    output
+        .match_indices('%')
+        .filter_map(|(percent_index, _)| {
+            let before_percent = &output[..percent_index];
+            let digits_start = before_percent
+                .char_indices()
+                .rev()
+                .take_while(|(_, character)| character.is_ascii_digit())
+                .last()
+                .map(|(index, _)| index)?;
+            let digits = &before_percent[digits_start..];
+            let progress = digits.parse::<u8>().ok()?;
+            (progress <= 100).then_some(progress)
+        })
+        .next_back()
+}
+
+fn flash_upload_status(output: &str) -> Option<String> {
+    let upload = output.rsplit("Uploading ").next()?;
+    if upload.len() == output.len() {
+        return None;
+    }
+    let name = upload
+        .split(['\n', '\r', '\u{8}'])
+        .next()
+        .unwrap_or_default()
+        .trim();
+    (!name.is_empty()).then(|| format!("Uploading {name}"))
+}
+
 fn append_xml_element(xml: &mut String, name: &str, value: &str) {
     xml.push_str("  <");
     xml.push_str(name);
@@ -652,6 +911,74 @@ fn archive_basename(path: &Path, label: &str) -> Result<String, String> {
         .to_owned();
     validate_xml_text(&basename, "Archive filename")?;
     Ok(basename)
+}
+
+fn parse_pit_file(path: &Path) -> Result<Vec<PitPartition>, String> {
+    let data = fs::read(path)
+        .map_err(|error| format!("Could not read PIT file '{}': {error}", path.display()))?;
+    parse_pit_bytes(&data)
+}
+
+fn parse_pit_bytes(data: &[u8]) -> Result<Vec<PitPartition>, String> {
+    const HEADER_SIZE: usize = 28;
+    const ENTRY_SIZE: usize = 132;
+    const FILE_IDENTIFIER: u32 = 0x1234_9876;
+
+    let read_u32 = |offset: usize| -> Option<u32> {
+        let bytes: [u8; 4] = data.get(offset..offset + 4)?.try_into().ok()?;
+        Some(u32::from_le_bytes(bytes))
+    };
+    if read_u32(0) != Some(FILE_IDENTIFIER) {
+        return Err("The selected file is not a valid Heimdall PIT file.".to_owned());
+    }
+
+    let entry_count = read_u32(4)
+        .ok_or_else(|| "The PIT file is truncated before its entry count.".to_owned())?
+        as usize;
+    let required_size = HEADER_SIZE
+        .checked_add(
+            entry_count
+                .checked_mul(ENTRY_SIZE)
+                .ok_or_else(|| "The PIT entry count is too large.".to_owned())?,
+        )
+        .ok_or_else(|| "The PIT file size is invalid.".to_owned())?;
+    if entry_count == 0 || data.len() < required_size {
+        return Err("The PIT file is truncated or contains no entries.".to_owned());
+    }
+
+    let read_field = |offset: usize, length: usize| -> Result<String, String> {
+        let bytes = data
+            .get(offset..offset + length)
+            .ok_or_else(|| "The PIT file is truncated within a partition entry.".to_owned())?;
+        let end = bytes
+            .iter()
+            .position(|byte| *byte == 0)
+            .unwrap_or(bytes.len());
+        Ok(String::from_utf8_lossy(&bytes[..end]).trim().to_owned())
+    };
+    let mut partitions = Vec::new();
+    let mut ids = std::collections::HashSet::new();
+    for index in 0..entry_count {
+        let offset = HEADER_SIZE + index * ENTRY_SIZE;
+        let id = read_u32(offset + 8)
+            .ok_or_else(|| "The PIT file is truncated within a partition entry.".to_owned())?;
+        let name = read_field(offset + 36, 32)?;
+        if name.is_empty() || name == "PIT" || name == "PT" {
+            continue;
+        }
+        if !ids.insert(id) {
+            return Err(format!("The PIT contains duplicate partition ID {id}."));
+        }
+        partitions.push(PitPartition {
+            id,
+            name,
+            flash_filename: read_field(offset + 68, 32)?,
+        });
+    }
+    if partitions.is_empty() {
+        return Err("The PIT contains no flashable partitions.".to_owned());
+    }
+    Ok(partitions)
 }
 
 fn validate_package_input(input: &PackageInput) -> Result<PackagePlan, String> {
@@ -701,6 +1028,7 @@ fn validate_package_input(input: &PackageInput) -> Result<PackagePlan, String> {
         path: pit_path,
         archive_name: pit_name,
     };
+    let pit_partitions = parse_pit_file(&pit.path)?;
     let mut ids = std::collections::HashSet::new();
     let mut files = Vec::with_capacity(input.files.len());
     for mapping in &input.files {
@@ -714,6 +1042,14 @@ fn validate_package_input(input: &PackageInput) -> Result<PackagePlan, String> {
         let partition_id = id_text.parse::<u32>().map_err(|_| {
             format!("Partition ID '{id_text}' is outside the supported integer range.")
         })?;
+        if !pit_partitions
+            .iter()
+            .any(|partition| partition.id == partition_id)
+        {
+            return Err(format!(
+                "Partition ID {partition_id} is not flashable in the selected PIT."
+            ));
+        }
         if !ids.insert(partition_id) {
             return Err(format!(
                 "Partition ID {partition_id} is used more than once."
@@ -1272,19 +1608,20 @@ fn requires_flash_confirmation(arguments: &[String]) -> bool {
 }
 
 fn forward_output<R: BufRead>(reader: R, sender: Sender<ProcessEvent>) {
-    for line in reader.lines() {
-        match line {
-            Ok(line) => {
-                if sender
-                    .send(ProcessEvent::Output(format!("{line}\n")))
-                    .is_err()
-                {
+    let mut reader = reader;
+    let mut buffer = [0; 2048];
+    loop {
+        match reader.read(&mut buffer) {
+            Ok(0) => return,
+            Ok(count) => {
+                let output = String::from_utf8_lossy(&buffer[..count]).into_owned();
+                if sender.send(ProcessEvent::Output(output)).is_err() {
                     return;
                 }
             }
             Err(error) => {
                 let _ = sender.send(ProcessEvent::Output(format!(
-                    "Could not read Heimdall output: {error}\n"
+                    "\nCould not read Heimdall output: {error}\n"
                 )));
                 return;
             }
@@ -1417,6 +1754,7 @@ impl eframe::App for HeimdallApp {
         let mut start_package_build = false;
         let mut utility_command = None;
         let mut load_package_action = None;
+        let mut flash_form_action = None;
         let package_tab_enabled =
             !self.package.pit_path.trim().is_empty() && !self.package.files.is_empty();
         egui::CentralPanel::default().show(context, |ui| {
@@ -1455,108 +1793,111 @@ impl eframe::App for HeimdallApp {
             if self.active_tab == AppTab::LoadPackage {
                 load_package_action = render_load_package_tab(ui, self);
             } else if self.active_tab == AppTab::Cli {
-                ui.add_space(8.0);
-                ui.horizontal(|ui| {
-                    let detect = ui.add_enabled(
-                        !self.busy,
-                        egui::Button::new("Detect device").selected(self.action == "detect"),
+                egui::ScrollArea::vertical().show(ui, |ui| {
+                    flash_form_action = render_flash_configuration(
+                        ui,
+                        &mut self.package,
+                        &mut self.resume_connection,
+                        self.busy,
+                        &self.status,
+                        &self.output,
+                        self.flash_progress,
                     );
-                    let version = ui.add_enabled(
-                        !self.busy,
-                        egui::Button::new("Show CLI version").selected(self.action == "version"),
+
+                    ui.add_space(8.0);
+                    ui.colored_label(
+                        egui::Color32::from_rgb(235, 180, 90),
+                        "Flashing can permanently damage your device. Verify the device, every argument, and every firmware file before proceeding.",
                     );
-                    if detect.clicked() {
-                        self.action = "detect".to_owned();
-                        self.arguments.clear();
-                        let arguments = compose_arguments(&self.action, &self.arguments);
-                        self.run(arguments);
-                    }
-                    if version.clicked() {
-                        self.action = "version".to_owned();
-                        self.arguments.clear();
-                        let arguments = compose_arguments(&self.action, &self.arguments);
-                        self.run(arguments);
-                    }
-                });
 
-                ui.add_space(8.0);
-                ui.horizontal(|ui| {
-                    ui.label("Action");
-                    ui.text_edit_singleline(&mut self.action);
-                    ui.label("Edit this to run any current or future CLI action.");
-                });
+                    ui.collapsing("Advanced CLI command and output", |ui| {
+                        ui.horizontal(|ui| {
+                            let detect = ui.add_enabled(
+                                !self.busy,
+                                egui::Button::new("Detect device")
+                                    .selected(self.action == "detect"),
+                            );
+                            let version = ui.add_enabled(
+                                !self.busy,
+                                egui::Button::new("Show CLI version")
+                                    .selected(self.action == "version"),
+                            );
+                            if detect.clicked() {
+                                self.action = "detect".to_owned();
+                                self.arguments.clear();
+                                let arguments = compose_arguments(&self.action, &self.arguments);
+                                self.run(arguments);
+                            }
+                            if version.clicked() {
+                                self.action = "version".to_owned();
+                                self.arguments.clear();
+                                let arguments = compose_arguments(&self.action, &self.arguments);
+                                self.run(arguments);
+                            }
+                        });
 
-                ui.horizontal(|ui| {
-                    ui.label("Command options and values — one argv item per line");
-                    ui.label("No shell parsing or expansion is performed.");
-                    if ui
-                        .add_enabled(!self.busy, egui::Button::new("Run action"))
-                        .clicked()
-                    {
-                        self.run(compose_arguments(&self.action, &self.arguments));
-                    }
-                });
-                ui.add_enabled(
-                    !self.busy,
-                    egui::TextEdit::multiline(&mut self.arguments)
-                        .desired_rows(3)
-                        .hint_text("--verbose\n--pit\n/path/to/pit file.pit"),
-                );
-
-                ui.add_space(8.0);
-                render_flash_configuration(
-                    ui,
-                    &mut self.package,
-                    &mut self.resume_connection,
-                );
-
-                ui.add_space(8.0);
-                ui.colored_label(
-                    egui::Color32::from_rgb(235, 180, 90),
-                    "Flashing can permanently damage your device. Verify the device, every argument, and every firmware file before proceeding.",
-                );
-
-                ui.add_space(8.0);
-                ui.heading(format!("Heimdall {} command help", self.action));
-                let command_help = self
-                    .commands
-                    .iter()
-                    .find(|command| command.name == self.action);
-                egui::ScrollArea::vertical()
-                    .id_salt("action-help")
-                    .max_height(180.0)
-                    .show(ui, |ui| {
-                        if let Some(command) = command_help {
-                            ui.monospace(&command.details);
-                        } else if let Some(error) = &self.metadata_error {
-                            ui.colored_label(egui::Color32::LIGHT_RED, error);
-                            ui.label("Enter an action manually above; its arguments are still passed through.");
-                        } else {
-                            ui.label("Loading the complete action and option list from the bundled CLI…");
-                        }
-                    });
-
-                ui.add_space(8.0);
-                ui.horizontal(|ui| {
-                    ui.heading("Output");
-                    if ui
-                        .add_enabled(!self.busy, egui::Button::new("Clear"))
-                        .clicked()
-                    {
-                        self.output.clear();
-                    }
-                });
-                egui::ScrollArea::vertical()
-                    .auto_shrink([false, false])
-                    .stick_to_bottom(true)
-                    .show(ui, |ui| {
-                        ui.add(
-                            egui::TextEdit::multiline(&mut self.output)
-                                .desired_width(f32::INFINITY)
-                                .interactive(false)
-                                .font(egui::TextStyle::Monospace),
+                        ui.horizontal(|ui| {
+                            ui.label("Action");
+                            ui.text_edit_singleline(&mut self.action);
+                            ui.label("Edit this to run any current or future CLI action.");
+                        });
+                        ui.horizontal(|ui| {
+                            ui.label("Command options and values — one argv item per line");
+                            ui.label("No shell parsing or expansion is performed.");
+                            if ui
+                                .add_enabled(!self.busy, egui::Button::new("Run action"))
+                                .clicked()
+                            {
+                                self.run(compose_arguments(&self.action, &self.arguments));
+                            }
+                        });
+                        ui.add_enabled(
+                            !self.busy,
+                            egui::TextEdit::multiline(&mut self.arguments)
+                                .desired_rows(3)
+                                .hint_text("--verbose\n--pit\n/path/to/pit file.pit"),
                         );
+                        ui.heading(format!("Heimdall {} command help", self.action));
+                        let command_help = self
+                            .commands
+                            .iter()
+                            .find(|command| command.name == self.action);
+                        egui::ScrollArea::vertical()
+                            .id_salt("action-help")
+                            .max_height(180.0)
+                            .show(ui, |ui| {
+                                if let Some(command) = command_help {
+                                    ui.monospace(&command.details);
+                                } else if let Some(error) = &self.metadata_error {
+                                    ui.colored_label(egui::Color32::LIGHT_RED, error);
+                                    ui.label("Enter an action manually above; its arguments are still passed through.");
+                                } else {
+                                    ui.label("Loading the complete action and option list from the bundled CLI…");
+                                }
+                            });
+                        ui.horizontal(|ui| {
+                            ui.heading("Output");
+                            if ui
+                                .add_enabled(!self.busy, egui::Button::new("Clear"))
+                                .clicked()
+                            {
+                                self.output.clear();
+                            }
+                        });
+                        egui::ScrollArea::vertical()
+                            .auto_shrink([false, false])
+                            .stick_to_bottom(true)
+                            .max_height(220.0)
+                            .show(ui, |ui| {
+                                ui.add(
+                                    egui::TextEdit::multiline(&mut self.output)
+                                        .desired_width(f32::INFINITY)
+                                        .interactive(false)
+                                        .font(egui::TextStyle::Monospace),
+                                );
+                            });
                     });
+                });
             } else {
                 if self.active_tab == AppTab::CreatePackage {
                     start_package_build = render_package_form(ui, &mut self.package);
@@ -1598,6 +1939,28 @@ impl eframe::App for HeimdallApp {
         }
         if let Some(arguments) = utility_command {
             self.run(arguments);
+        }
+        match flash_form_action {
+            Some(FlashFormAction::BrowsePit) => {
+                if let Some(path) = rfd::FileDialog::new()
+                    .add_filter("PIT files", &["pit"])
+                    .pick_file()
+                {
+                    self.select_flash_pit(path);
+                }
+            }
+            Some(FlashFormAction::BrowsePartitionFile) => {
+                if let Some(path) = rfd::FileDialog::new().pick_file() {
+                    self.select_partition_file(path);
+                }
+            }
+            Some(FlashFormAction::AddPartition) => self.add_flash_partition(),
+            Some(FlashFormAction::RemovePartition) => self.remove_selected_flash_partition(),
+            Some(FlashFormAction::StartFlash) => match build_flash_arguments(&self.package) {
+                Ok(arguments) => self.run(arguments),
+                Err(error) => self.status = error,
+            },
+            None => {}
         }
         match load_package_action {
             Some(LoadPackageAction::Browse) => {
@@ -1976,59 +2339,231 @@ fn render_flash_configuration(
     ui: &mut egui::Ui,
     package: &mut PackageForm,
     resume_connection: &mut bool,
-) {
-    ui.group(|ui| {
-        ui.heading("Options");
-        ui.columns(2, |columns| {
-            columns[0].group(|ui| {
-                ui.heading("PIT");
-                ui.text_edit_singleline(&mut package.pit_path);
-                ui.checkbox(&mut package.repartition, "Repartition");
-            });
-            columns[1].group(|ui| {
-                ui.heading("Partition Details");
-                egui::Grid::new("partition-input-grid")
-                    .num_columns(2)
-                    .spacing([8.0, 4.0])
-                    .show(ui, |ui| {
-                        ui.label("Partition ID");
-                        ui.text_edit_singleline(&mut package.new_partition_id);
-                        ui.end_row();
-                        ui.label("File");
-                        ui.text_edit_singleline(&mut package.new_file_path);
-                        ui.end_row();
-                    });
-                if ui.button("Add").clicked() {
-                    package.files.push(PartitionFileInput {
-                        partition_id: std::mem::take(&mut package.new_partition_id),
-                        path: std::mem::take(&mut package.new_file_path),
-                    });
-                }
-                let mut remove_file = None;
-                egui::ScrollArea::vertical()
-                    .max_height(90.0)
-                    .show(ui, |ui| {
-                        for (index, file) in package.files.iter().enumerate() {
-                            ui.horizontal(|ui| {
-                                ui.label(format!("{} — {}", file.partition_id, file.path));
-                                if ui.small_button("Remove").clicked() {
-                                    remove_file = Some(index);
-                                }
-                            });
+    busy: bool,
+    status: &str,
+    output: &str,
+    flash_progress: u8,
+) -> Option<FlashFormAction> {
+    let mut action = None;
+    let pit_loaded =
+        !package.pit_partitions.is_empty() && Path::new(package.pit_path.trim()).is_file();
+    let valid_settings = flash_settings_valid(package);
+    let files_ready = package
+        .files
+        .iter()
+        .all(|file| !file.path.trim().is_empty() && Path::new(file.path.trim()).is_file());
+    let used_ids: std::collections::HashSet<u32> = package
+        .files
+        .iter()
+        .filter_map(|file| file.partition_id.parse().ok())
+        .collect();
+    let can_add = pit_loaded
+        && files_ready
+        && package
+            .pit_partitions
+            .iter()
+            .any(|partition| !used_ids.contains(&partition.id));
+    let selected_index = package
+        .selected_file_index
+        .filter(|index| *index < package.files.len());
+    let selected_id =
+        selected_index.and_then(|index| package.files[index].partition_id.parse::<u32>().ok());
+    let partition_choices: Vec<PitPartition> = package
+        .pit_partitions
+        .iter()
+        .filter(|partition| !used_ids.contains(&partition.id) || Some(partition.id) == selected_id)
+        .cloned()
+        .collect();
+
+    ui.columns(2, |columns| {
+        columns[0].vertical(|ui| {
+            ui.group(|ui| {
+                ui.heading("Options");
+                ui.group(|ui| {
+                    ui.heading("PIT");
+                    ui.horizontal(|ui| {
+                        let mut pit_path = package.pit_path.clone();
+                        ui.add(
+                            egui::TextEdit::singleline(&mut pit_path)
+                                .desired_width((ui.available_width() - 70.0).max(0.0))
+                                .interactive(false),
+                        );
+                        if ui
+                            .add_enabled(!busy, egui::Button::new("Browse"))
+                            .clicked()
+                        {
+                            action = Some(FlashFormAction::BrowsePit);
                         }
                     });
-                if let Some(index) = remove_file {
-                    package.files.remove(index);
+                    ui.add_enabled_ui(pit_loaded && !busy, |ui| {
+                        ui.checkbox(&mut package.repartition, "Repartition");
+                    });
+                    if !pit_loaded {
+                        ui.label("Load a valid PIT file to enable Repartition and partition mapping.");
+                    }
+                });
+
+                ui.group(|ui| {
+                    ui.heading("Partition Details");
+                    let mut selection = selected_id;
+                    let selected_name = selected_id
+                        .and_then(|id| {
+                            package
+                                .pit_partitions
+                                .iter()
+                                .find(|partition| partition.id == id)
+                        })
+                        .map(|partition| partition.name.as_str())
+                        .unwrap_or("Select a partition");
+                    ui.horizontal(|ui| {
+                        ui.label("Partition Name");
+                        ui.add_enabled_ui(
+                            selected_index.is_some() && pit_loaded && !busy,
+                            |ui| {
+                                egui::ComboBox::from_id_salt("flash-partition-name")
+                                    .selected_text(selected_name)
+                                    .show_ui(ui, |ui| {
+                                        for partition in &partition_choices {
+                                            ui.selectable_value(
+                                                &mut selection,
+                                                Some(partition.id),
+                                                &partition.name,
+                                            );
+                                        }
+                                    });
+                            });
+                    });
+                    if selection != selected_id {
+                        if let (Some(index), Some(id)) = (selected_index, selection) {
+                            package.files[index].partition_id = id.to_string();
+                        }
+                    }
+                    ui.horizontal(|ui| {
+                        ui.label("File");
+                        let mut file_path = selected_index
+                            .and_then(|index| package.files.get(index))
+                            .map(|file| file.path.clone())
+                            .unwrap_or_default();
+                        ui.add(
+                            egui::TextEdit::singleline(&mut file_path)
+                                .desired_width((ui.available_width() - 70.0).max(0.0))
+                                .interactive(false),
+                        );
+                        if ui
+                            .add_enabled(
+                                selected_index.is_some() && pit_loaded && !busy,
+                                egui::Button::new("Browse"),
+                            )
+                            .clicked()
+                        {
+                            action = Some(FlashFormAction::BrowsePartitionFile);
+                        }
+                    });
+                });
+            });
+
+            ui.group(|ui| {
+                ui.heading("Status");
+                let mut display_output = output.to_owned();
+                egui::ScrollArea::vertical()
+                    .max_height(150.0)
+                    .stick_to_bottom(true)
+                    .show(ui, |ui| {
+                        ui.add(
+                            egui::TextEdit::multiline(&mut display_output)
+                                .desired_width(f32::INFINITY)
+                                .desired_rows(5)
+                                .interactive(false)
+                                .font(egui::TextStyle::Monospace),
+                        );
+                    });
+                ui.horizontal(|ui| {
+                    ui.label(status);
+                    ui.add(
+                        egui::ProgressBar::new(flash_progress as f32 / 100.0)
+                            .text(format!("{flash_progress}%"))
+                            .desired_width(ui.available_width()),
+                    );
+                });
+            });
+        });
+
+        columns[1].vertical(|ui| {
+            ui.group(|ui| {
+                ui.heading("Partitions (Files)");
+                ui.add_enabled_ui(pit_loaded && !busy, |ui| {
+                    egui::ScrollArea::vertical()
+                        .max_height(250.0)
+                        .show(ui, |ui| {
+                            for (index, file) in package.files.iter().enumerate() {
+                                let partition_name = file
+                                    .partition_id
+                                    .parse::<u32>()
+                                    .ok()
+                                    .and_then(|id| {
+                                        package
+                                            .pit_partitions
+                                            .iter()
+                                            .find(|partition| partition.id == id)
+                                    })
+                                    .map(|partition| partition.name.as_str())
+                                    .unwrap_or("Unknown partition");
+                                let filename = Path::new(&file.path)
+                                    .file_name()
+                                    .and_then(|name| name.to_str())
+                                    .filter(|name| !name.is_empty())
+                                    .unwrap_or("(select a file)");
+                                if ui
+                                    .selectable_label(
+                                        package.selected_file_index == Some(index),
+                                        format!("{partition_name} — {filename}"),
+                                    )
+                                    .clicked()
+                                {
+                                    package.selected_file_index = Some(index);
+                                }
+                            }
+                        });
+                });
+                ui.horizontal(|ui| {
+                    if ui
+                        .add_enabled(can_add && !busy, egui::Button::new("Add"))
+                        .clicked()
+                    {
+                        action = Some(FlashFormAction::AddPartition);
+                    }
+                    ui.button("?").on_hover_text(
+                        "Use Add to add additional files to be flashed. Select a partition and file before adding more.",
+                    );
+                    if ui
+                        .add_enabled(selected_index.is_some() && !busy, egui::Button::new("Remove"))
+                        .clicked()
+                    {
+                        action = Some(FlashFormAction::RemovePartition);
+                    }
+                });
+            });
+
+            ui.group(|ui| {
+                ui.heading("Session");
+                ui.add_enabled_ui(valid_settings && !busy, |ui| {
+                    ui.checkbox(&mut package.no_reboot, "No Reboot");
+                    ui.checkbox(resume_connection, "Resume Connection");
+                });
+                ui.label("Start Flash remains unavailable until at least one complete partition/file mapping is added.");
+                if ui
+                    .add_enabled(
+                        valid_settings && !busy,
+                        egui::Button::new("Start Flash"),
+                    )
+                    .clicked()
+                {
+                    action = Some(FlashFormAction::StartFlash);
                 }
             });
         });
-        ui.group(|ui| {
-            ui.heading("Session");
-            ui.checkbox(&mut package.no_reboot, "No Reboot");
-            ui.checkbox(resume_connection, "Resume Connection");
-            ui.label("No Reboot is included in firmware package metadata.");
-        });
     });
+    action
 }
 
 fn render_package_form(ui: &mut egui::Ui, package: &mut PackageForm) -> bool {
@@ -2167,10 +2702,11 @@ fn render_package_form(ui: &mut egui::Ui, package: &mut PackageForm) -> bool {
 #[cfg(test)]
 mod tests {
     use super::{
-        apply_flash_preferences, build_firmware_package, compose_arguments, parse_arguments,
-        parse_command_help, parse_firmware_manifest, read_firmware_package,
-        requires_flash_confirmation, validate_package_input, AppTab, HeimdallApp, PackageInput,
-        PartitionFileInput, SupportedDevice,
+        apply_flash_preferences, build_firmware_package, build_flash_arguments, compose_arguments,
+        flash_settings_valid, parse_arguments, parse_command_help, parse_firmware_manifest,
+        parse_flash_progress, parse_pit_bytes, read_firmware_package, requires_flash_confirmation,
+        validate_package_input, AppTab, HeimdallApp, PackageForm, PackageInput, PartitionFileInput,
+        SupportedDevice,
     };
     use flate2::read::GzDecoder;
     use std::{
@@ -2193,10 +2729,28 @@ mod tests {
         directory
     }
 
+    fn pit_fixture() -> Vec<u8> {
+        let mut data = vec![0; 28 + 4 * 132];
+        data[0..4].copy_from_slice(&0x1234_9876u32.to_le_bytes());
+        data[4..8].copy_from_slice(&4u32.to_le_bytes());
+        for (index, id, name, filename) in [
+            (0usize, 42u32, "SYSTEM", "system.img"),
+            (1, 2, "PIT", "partition.pit"),
+            (2, 3, "PT", ""),
+            (3, 43, "CACHE", "cache.img"),
+        ] {
+            let offset = 28 + index * 132;
+            data[offset + 8..offset + 12].copy_from_slice(&id.to_le_bytes());
+            data[offset + 36..offset + 36 + name.len()].copy_from_slice(name.as_bytes());
+            data[offset + 68..offset + 68 + filename.len()].copy_from_slice(filename.as_bytes());
+        }
+        data
+    }
+
     fn valid_package_input(directory: &std::path::Path) -> PackageInput {
         let pit = directory.join("layout.pit");
         let image = directory.join("system.img");
-        fs::write(&pit, b"pit-data").expect("PIT fixture should be written");
+        fs::write(&pit, pit_fixture()).expect("PIT fixture should be written");
         fs::write(&image, b"image-data").expect("image fixture should be written");
         PackageInput {
             firmware_name: "Firmware & <test>".to_owned(),
@@ -2235,6 +2789,87 @@ mod tests {
                 "  layout.pit  ".to_owned()
             ]
         );
+    }
+
+    #[test]
+    fn parses_flashable_pit_entries_and_rejects_truncated_data() {
+        let partitions = parse_pit_bytes(&pit_fixture()).expect("PIT fixture should parse");
+        assert_eq!(partitions.len(), 2);
+        assert_eq!(partitions[0].id, 42);
+        assert_eq!(partitions[0].name, "SYSTEM");
+        assert_eq!(partitions[0].flash_filename, "system.img");
+        assert!(parse_pit_bytes(&pit_fixture()[..40]).is_err());
+    }
+
+    #[test]
+    fn flash_settings_require_a_valid_pit_and_complete_file_mappings() {
+        let directory = package_test_dir();
+        let mut package = PackageForm::default();
+        let pit = directory.join("layout.pit");
+        let image = directory.join("system.img");
+        fs::write(&pit, pit_fixture()).expect("PIT fixture should be written");
+        fs::write(&image, b"image-data").expect("image fixture should be written");
+        package.pit_path = pit.display().to_string();
+        package.pit_partitions = parse_pit_bytes(&pit_fixture()).expect("PIT fixture should parse");
+        package.files.push(PartitionFileInput {
+            partition_id: "42".to_owned(),
+            path: image.display().to_string(),
+        });
+        assert!(flash_settings_valid(&package));
+        package.files[0].path.clear();
+        assert!(!flash_settings_valid(&package));
+        package.files[0].path = image.display().to_string();
+        package.repartition = true;
+        package.no_reboot = true;
+        assert_eq!(
+            build_flash_arguments(&package).expect("complete flash settings should build"),
+            vec![
+                "flash",
+                "--repartition",
+                "--pit",
+                pit.to_str().unwrap(),
+                "--42",
+                image.to_str().unwrap(),
+                "--no-reboot"
+            ]
+        );
+        fs::remove_dir_all(directory).expect("test files should be cleaned up");
+    }
+
+    #[test]
+    fn changing_pit_remaps_existing_files_by_partition_name() {
+        let directory = package_test_dir();
+        let pit = directory.join("new-layout.pit");
+        let image = directory.join("system.img");
+        let mut pit_data = pit_fixture();
+        pit_data[28 + 8..28 + 12].copy_from_slice(&99u32.to_le_bytes());
+        fs::write(&pit, pit_data).expect("replacement PIT should be written");
+        fs::write(&image, b"image-data").expect("image fixture should be written");
+
+        let mut app = HeimdallApp::default();
+        app.package.pit_partitions =
+            parse_pit_bytes(&pit_fixture()).expect("original PIT fixture should parse");
+        app.package.files.push(PartitionFileInput {
+            partition_id: "42".to_owned(),
+            path: image.display().to_string(),
+        });
+        app.package.selected_file_index = Some(0);
+
+        app.select_flash_pit(pit.clone());
+
+        assert_eq!(app.package.pit_path, pit.display().to_string());
+        assert_eq!(app.package.files[0].partition_id, "99");
+        assert!(app.status.contains("Loaded PIT"));
+        fs::remove_dir_all(directory).expect("test files should be cleaned up");
+    }
+
+    #[test]
+    fn extracts_flash_percentages_from_heimdall_output() {
+        assert_eq!(parse_flash_progress("Uploading SYSTEM\n 42%\x08"), Some(42));
+        assert_eq!(parse_flash_progress("4%\x0864%\x08"), Some(64));
+        assert_eq!(parse_flash_progress("complete 100%"), Some(100));
+        assert_eq!(parse_flash_progress("Uploading SYSTEM"), None);
+        assert_eq!(parse_flash_progress("Loading 101%"), None);
     }
 
     #[test]
@@ -2404,7 +3039,7 @@ mod tests {
                 .unwrap()
                 .1
                 .as_slice(),
-            b"pit-data"
+            pit_fixture().as_slice()
         );
         assert_eq!(
             entries
@@ -2441,7 +3076,7 @@ mod tests {
         assert_eq!(loaded.manifest.files[0].filename, "system.img");
         assert_eq!(
             fs::read(loaded.directory.path().join("layout.pit")).expect("PIT should be extracted"),
-            b"pit-data"
+            pit_fixture()
         );
         assert_eq!(
             fs::read(loaded.directory.path().join("system.img"))

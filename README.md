@@ -43,13 +43,17 @@ The header shows both versions separately: the GUI/AppImage release version and 
 ./dist/*.AppImage heimdall version
 ```
 
+## Flash
+
+The **Flash** tab parses a selected PIT before enabling Repartition or partition mapping. Add a partition, choose its PIT name, then browse for its image; the Partitions (Files) list tracks each mapping. Start Flash, No Reboot, and the Flash-tab Resume Connection option remain disabled until a valid PIT and at least one existing partition file are configured. Start Flash assembles the Heimdall arguments and retains the typed `FLASH` confirmation. The Status panel shows Heimdall output, its current status, and parsed upload progress. The complete raw CLI action and output controls remain available under **Advanced CLI command and output**.
+
 ## Load Package
 
 The **Load Package** tab browses for Heimdall `.gz` firmware packages, reads `firmware.xml`, and displays the firmware name/version, platform, developers, supported devices, included files, and repartition/no-reboot recommendations. The recommendation options become editable after a package has loaded successfully and start with the values from its manifest. **Developer Homepage** opens the package's optional homepage URL in the system browser when it is a valid HTTP(S) link. **Load / Customise** extracts the referenced PIT and images to a temporary directory, fills in the Flash tab's `--pit`, partition-ID arguments, and options, then switches to Flash for review. It does not start flashing; the existing typed `FLASH` confirmation is still required.
 
 ## Create Package
 
-The **Create Package** tab follows the original frontend's grouped layout: firmware and platform fields across the top, developer details and optional URLs below, and supported-device and device-information panels at the bottom. Set the PIT, repartition/no-reboot options, and numeric partition/file mappings on the **Flash** tab first; Create Package becomes available once a PIT and at least one mapping are set. Enter an output path for the `.tar.gz`.
+The **Create Package** tab follows the original frontend's grouped layout: firmware and platform fields across the top, developer details and optional URLs below, and supported-device and device-information panels at the bottom. Set the PIT, repartition/no-reboot options, and partition/file mappings on the **Flash** tab first; Create Package becomes available once a PIT and at least one mapping are set. Enter an output path for the `.tar.gz`.
 
 The package contains a generated `firmware.xml`, the PIT, and the selected files at the archive root. Required values are validated; XML text is escaped; source files must be regular files and not symlinks; archive basenames must be unique; and an existing output file is never overwritten. The package builder does not flash a device.
 
