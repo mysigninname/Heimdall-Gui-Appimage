@@ -45,7 +45,7 @@ The header shows both versions separately: the GUI/AppImage release version and 
 
 ## Flash
 
-The **Flash** tab parses a selected PIT before enabling Repartition or partition mapping. Add a partition, choose its PIT name, then browse for its image; the Partitions (Files) list tracks each mapping. Start Flash, No Reboot, and the Flash-tab Resume Connection option remain disabled until a valid PIT and at least one existing partition file are configured. Start Flash assembles the Heimdall arguments and retains the typed `FLASH` confirmation. The Status panel shows Heimdall output, its current status, and parsed upload progress. The complete raw CLI action and output controls remain available under **Advanced CLI command and output**.
+The **Flash** tab parses a selected PIT before enabling Repartition or partition mapping. Add a partition, choose its PIT name, then browse for its image; the Partitions (Files) list tracks each mapping. Its rows can be selected to edit or remove that mapping. **Start**, **No Reboot**, and the Flash-tab **Resume Connection** option remain disabled until a valid PIT and at least one existing partition file are configured. Start assembles the Heimdall arguments and retains the typed `FLASH` confirmation. The Status panel shows Heimdall output, its current status, and parsed upload progress. The complete raw CLI action and output controls remain available under **Advanced CLI command and output**.
 
 ## Load Package
 

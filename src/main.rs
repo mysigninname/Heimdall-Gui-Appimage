@@ -2504,7 +2504,12 @@ fn render_flash_configuration(
         columns[1].vertical(|ui| {
             ui.group(|ui| {
                 ui.heading("Partitions (Files)");
-                egui::Frame::group(ui.style()).show(ui, |ui| {
+                let field_fill = ui.visuals().widgets.inactive.bg_fill;
+                let field_stroke = ui.visuals().widgets.inactive.bg_stroke;
+                egui::Frame::new()
+                    .fill(field_fill)
+                    .stroke(field_stroke)
+                    .show(ui, |ui| {
                     let list_width = ui.available_width();
                     ui.allocate_ui_with_layout(
                         egui::vec2(list_width, 190.0),
@@ -2533,10 +2538,21 @@ fn render_flash_configuration(
                                                 .and_then(|name| name.to_str())
                                                 .filter(|name| !name.is_empty())
                                                 .unwrap_or("(select a file)");
+                                            let selected =
+                                                package.selected_file_index == Some(index);
                                             if ui
-                                                .selectable_label(
-                                                    package.selected_file_index == Some(index),
-                                                    format!("{partition_name} — {filename}"),
+                                                .add_sized(
+                                                    [
+                                                        ui.available_width(),
+                                                        ui.spacing().interact_size.y,
+                                                    ],
+                                                    egui::SelectableLabel::new(
+                                                        selected,
+                                                        format!("{partition_name} — {filename}"),
+                                                    ),
+                                                )
+                                                .on_hover_text(
+                                                    "Select this partition to view its details or remove it.",
                                                 )
                                                 .clicked()
                                             {
@@ -2573,16 +2589,18 @@ fn render_flash_configuration(
                     ui.checkbox(&mut package.no_reboot, "No Reboot");
                     ui.checkbox(resume_connection, "Resume Connection");
                 });
-                ui.label("Start Flash remains unavailable until at least one complete partition/file mapping is added.");
-                if ui
-                    .add_enabled(
-                        valid_settings && !busy,
-                        egui::Button::new("Start Flash"),
-                    )
-                    .clicked()
-                {
-                    action = Some(FlashFormAction::StartFlash);
-                }
+                ui.label("Start remains unavailable until a partition and file are added.");
+                ui.horizontal(|ui| {
+                    if ui
+                        .add_enabled(valid_settings && !busy, egui::Button::new("Start"))
+                        .clicked()
+                    {
+                        action = Some(FlashFormAction::StartFlash);
+                    }
+                    ui.button("?").on_hover_text(
+                        "The \"Start\" button will remain inactive until at least one partition/file is added.",
+                    );
+                });
             });
         });
     });
